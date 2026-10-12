@@ -54,9 +54,21 @@ class Storage:
                 relevance_score INTEGER,    -- 0-100 分
                 is_notified INTEGER DEFAULT 0,
                 analysis TEXT,
+                published_date TEXT,
+                organization TEXT,
+                key_authors TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """)
+            # 平滑升级迁移已有数据库的字段
+            cursor.execute("PRAGMA table_info(processed_papers)")
+            cols = {row["name"] for row in cursor.fetchall()}
+            if "published_date" not in cols:
+                cursor.execute("ALTER TABLE processed_papers ADD COLUMN published_date TEXT")
+            if "organization" not in cols:
+                cursor.execute("ALTER TABLE processed_papers ADD COLUMN organization TEXT")
+            if "key_authors" not in cols:
+                cursor.execute("ALTER TABLE processed_papers ADD COLUMN key_authors TEXT")
             # 3. 对话追问会话表
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS email_chat_history (
@@ -135,18 +147,21 @@ class Storage:
         source: str,
         abstract: str,
         url: str,
-        pdf_url: str,
-        relevance_score: int,
-        is_notified: bool,
-        analysis: str
+        pdf_url: str = "",
+        relevance_score: int = 0,
+        is_notified: bool = False,
+        analysis: str = "",
+        published_date: str = "",
+        organization: str = "",
+        key_authors: str = ""
     ):
         """记录论文及其评估结果."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
             INSERT OR REPLACE INTO processed_papers
-            (paper_id, title, authors, source, abstract, url, pdf_url, relevance_score, is_notified, analysis, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (paper_id, title, authors, source, abstract, url, pdf_url, relevance_score, is_notified, analysis, published_date, organization, key_authors, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 paper_id,
                 title,
@@ -158,6 +173,9 @@ class Storage:
                 relevance_score,
                 1 if is_notified else 0,
                 analysis,
+                published_date,
+                organization,
+                key_authors,
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             ))
             conn.commit()

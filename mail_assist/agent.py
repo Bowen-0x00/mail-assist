@@ -35,7 +35,10 @@ class ScholarAnalysisResult:
     need_notify: bool           # 是否应当推送到微信
     url: str
     pdf_url: Optional[str]
-
+    published_date: str = ""    # 论文发表/发布时间 (如 2024-03-15)
+    organization: str = ""      # 发文单位/机构 (如 清华大学 / 斯坦福大学 / Google DeepMind)
+    research_group: str = ""    # 课题组/实验室 (如 PACMAN / DAWN Lab / CSAIL)
+    key_authors: str = ""       # 核心领衔学者/大佬/通讯作者/导师
 
 class TaskAgent:
     """日常与工作邮件事务分析 Agent."""
@@ -162,7 +165,7 @@ class ScholarAgent:
         keywords_desc = ", ".join(self.profile.keywords)
         exclude_desc = "\n".join([f"- {e}" for e in self.profile.exclude_topics])
 
-        system_prompt = f"""你是一位敏锐的科研导师与学术助手。请根据用户的研究兴趣画像，评估待选论文的相关度，并生成简短的速读导读卡片。
+        system_prompt = f"""你是一位敏锐的顶尖科研导师与学术助手。请根据用户的研究兴趣画像，深度评估待选学术论文的相关度，并生成包含【单位、课题组、领衔大佬、时间】的精炼导读卡片。
 
 【用户的核心研究方向】
 {topics_desc}
@@ -180,11 +183,15 @@ class ScholarAgent:
 
 【过滤红线规范】
 - 评估对象必须是【具体的学术研究论文】。
-- 严禁向用户推荐【学者个人主页 / 导师主页 / 机构主页】！无论该学者学术声誉多高、研究方向与用户多么契合，只要该条目为学者个人主页、主页链接 (包含 citations?user=)、会议征稿通知或订阅快讯本身，必须一律判定为非论文：
-  relevance_score 必须给出 0 到 15 分的低分，need_notify 强制为 false，core_contribution 说明：“该条目为学者主页，非学术论文”。
-请输出标准 JSON 格式：
+- 严禁向用户推荐【学者个人主页 / 导师主页 / 机构主页】！只要该条目为学者个人主页、主页链接 (包含 citations?user=)、会议征稿通知或快讯，必须一律判定为非论文：relevance_score 必须给出 0 到 15 分，need_notify 强制为 false。
+
+请以严格的 JSON 格式输出如下字段：
 {{
   "relevance_score": 0到100的整数分,
+  "organization": "发文组织/高校/企业机构名称，如：清华大学、斯坦福大学、Google DeepMind、UC Berkeley、MIT 等（根据元数据、作者或正文首页推断）",
+  "research_group": "发文课题组/实验室/团队名称，如：PACMAN 课题组、DAWN Lab、CSAIL、体系结构与系统实验室（若无法确定可简写所在院系或填无）",
+  "key_authors": "核心作者/领衔学者/通讯作者/知名大佬（重点指出谁是业界或学界领军人物/PI/导师，并附带其学术头衔或知名贡献，如：Onur Mutlu (IEEE/ACM Fellow, 体系结构权威)、陈天奇 (CMU / TVM 作者)、David Patterson (图灵奖得主)、一作 xxx 等）",
+  "published_date": "论文发布或发表日期，如 2024-03-15 或 2024年3月（优先提取标准发布时间）",
   "core_contribution": "1-2句话精炼提炼论文解决了什么新问题、提出了什么核心贡献",
   "method_highlight": "1句话概括核心技术方法、架构或数学机制",
   "relevance_reason": "说明为什么这篇论文与用户的研究方向相关，对用户有何启发",
@@ -197,12 +204,14 @@ class ScholarAgent:
             text_to_read += f"\n\n【论文正文摘要导读 (Intro/Conclusion)】:\n{paper.pdf_snippet}"
 
         user_prompt = f"""论文标题: {paper.title}
-作者: {', '.join(paper.authors) if paper.authors else '未指定'}
+作者列表: {', '.join(paper.authors) if paper.authors else '未指定'}
+已知发布时间: {paper.published_date or '未知'}
+已知发文机构: {paper.organization or '未在元数据中提供，请从正文首页/作者推断'}
 来源: {paper.source}
 链接: {paper.url}
 
-论文摘要与导读材料:
-{text_to_read[:3500]}"""
+论文摘要与正文导读 (包含首页作者单位与机构信息):
+{text_to_read[:3800]}"""
 
         data = self.llm.chat_json(system_prompt, user_prompt)
         if not data:
@@ -210,6 +219,14 @@ class ScholarAgent:
 
         score = int(data.get("relevance_score", 50))
         need_notify = bool(data.get("need_notify", score >= self.score_threshold))
+
+        org = str(data.get("organization", "")).strip() or (paper.organization or "未知机构")
+        group = str(data.get("research_group", "")).strip() or (paper.research_group or "")
+        pub_date = str(data.get("published_date", "")).strip() or (paper.published_date or "")
+        
+        key_authors = str(data.get("key_authors", "")).strip()
+        if not key_authors:
+            key_authors = paper.key_authors or (", ".join(paper.authors[:3]) if paper.authors else "未指定")
 
         return ScholarAnalysisResult(
             paper_id=paper.paper_id,
@@ -221,7 +238,11 @@ class ScholarAgent:
             tags=list(data.get("tags", [])),
             need_notify=need_notify,
             url=paper.url,
-            pdf_url=paper.pdf_url
+            pdf_url=paper.pdf_url,
+            published_date=pub_date,
+            organization=org,
+            research_group=group,
+            key_authors=key_authors
         )
 
     def _heuristic_evaluate(self, paper: PaperDetail) -> ScholarAnalysisResult:
@@ -238,11 +259,16 @@ class ScholarAgent:
                 tags=["学者主页", "已过滤"],
                 need_notify=False,
                 url=paper.url,
-                pdf_url=paper.pdf_url
+                pdf_url=paper.pdf_url,
+                published_date="",
+                organization="",
+                research_group="",
+                key_authors=""
             )
 
         content = f"{paper.title} {paper.abstract}".lower()
-        matched_topics = [tp for tp in self.profile.research_topics if any(k in content for k in tp.lower().split())]
+        matched_topics = [tp for tp in self.profile.research_topics if any(k.lower() in content for k in tp.split())]
+        matched_keywords = [kw for kw in self.profile.keywords if kw.lower() in content]
 
         score = 40
         if matched_topics:
@@ -251,15 +277,29 @@ class ScholarAgent:
             score += min(len(matched_keywords) * 10, 30)
 
         need_notify = score >= self.score_threshold
+
+        key_authors = paper.key_authors or ""
+        if not key_authors and paper.authors:
+            if len(paper.authors) == 1:
+                key_authors = paper.authors[0]
+            elif len(paper.authors) == 2:
+                key_authors = f"{paper.authors[0]}, {paper.authors[1]}"
+            else:
+                key_authors = f"一作: {paper.authors[0]}, 资深作者/PI: {paper.authors[-1]}"
+
         return ScholarAnalysisResult(
             paper_id=paper.paper_id,
             title=paper.title,
             relevance_score=score,
-            core_contribution=paper.abstract[:150] + "...",
+            core_contribution=paper.abstract[:150] + ("..." if len(paper.abstract) > 150 else ""),
             method_highlight="基于关键词自动匹配",
-            relevance_reason=f"匹配到关键词: {', '.join(matched_keywords)}",
+            relevance_reason=f"匹配到关键词: {', '.join(matched_keywords)}" if matched_keywords else "常规学术推荐",
             tags=matched_keywords[:3],
             need_notify=need_notify,
             url=paper.url,
-            pdf_url=paper.pdf_url
+            pdf_url=paper.pdf_url,
+            published_date=paper.published_date or "",
+            organization=paper.organization or "未知机构",
+            research_group=paper.research_group or "",
+            key_authors=key_authors
         )

@@ -176,3 +176,102 @@ def test_scholar_agent_profile_guard():
     assert res.relevance_score <= 15
     assert not res.need_notify
     assert "学者" in res.core_contribution or "拦截" in res.core_contribution
+
+def test_paper_metadata_and_date_extraction():
+    """测试学术邮件解析中对论文发布时间与日期的准确提取."""
+    arxiv_raw = """From: no-reply@arxiv.org
+Subject: cs.AR daily announcement
+Date: Wed, 12 Oct 2026 09:00:00 +0800
+Content-Type: text/plain; charset="utf-8"
+
+------------------------------------------------------------------------------
+\\\\
+arXiv:2403.12345
+Date: 2024-03-15
+Title: Accelerator Design for Near-Memory Computing
+Authors: John Smith, Alice Doe
+Categories: cs.AR
+
+This is the abstract text describing the accelerator.
+\\\\
+"""
+    parsed = EmailParser.parse_raw_email(arxiv_raw.encode("utf-8"))
+    assert parsed.is_academic
+    assert len(parsed.papers) == 1
+    paper = parsed.papers[0]
+    assert paper.published_date == "2024-03-15"
+    assert "John Smith" in paper.authors
+
+
+def test_scholar_agent_organization_and_key_authors_heuristic():
+    """测试 ScholarAgent 启发式评估对发文单位、课题组、领衔学者/大佬及时间的识别与输出."""
+    from mail_assist.config import UserProfile
+    from mail_assist.scholar import PaperDetail
+
+    cfg = ConfigManager()
+    llm = LLMClient(cfg.llm)
+    profile = UserProfile(
+        research_topics=["计算机体系结构", "AI 加速器"],
+        keywords=["Near-Memory", "Accelerator", "CXL"],
+        exclude_topics=[]
+    )
+    agent = ScholarAgent(llm, profile, score_threshold=65)
+
+    paper = PaperDetail(
+        paper_id="arxiv_2405.12345",
+        title="CXL Near-Memory Computing Accelerator for LLMs",
+        authors=["Alex Chen", "Bob Wang", "David Patterson"],
+        source="arxiv",
+        abstract="We design a CXL accelerator for Near-Memory computing in AI systems.",
+        url="https://arxiv.org/abs/2405.12345",
+        published_date="2024-05",
+        organization="UC Berkeley",
+        research_group="RISELab"
+    )
+    res = agent._heuristic_evaluate(paper)
+    assert res.relevance_score >= 65
+    assert res.need_notify
+    assert res.organization == "UC Berkeley"
+    assert res.research_group == "RISELab"
+    assert res.published_date == "2024-05"
+    assert "David Patterson" in res.key_authors
+    assert "Alex Chen" in res.key_authors
+
+
+def test_storage_paper_new_fields_and_persistence(temp_env):
+    """测试 Storage 数据库对发文单位、领衔学者及发布时间的持久化读写."""
+    storage, _ = temp_env
+    paper_id = "test_paper_org_001"
+    storage.record_paper(
+        paper_id=paper_id,
+        title="Transformer Acceleration on Chiplets",
+        authors="Researcher A, Professor B",
+        source="arxiv",
+        abstract="Chiplet-based design for deep learning.",
+        url="https://arxiv.org/abs/2401.99999",
+        pdf_url="https://arxiv.org/pdf/2401.99999.pdf",
+        relevance_score=88,
+        is_notified=True,
+        analysis="核心创新: Chiplet拓扑结构",
+        published_date="2024-01-20",
+        organization="清华大学 · PACMAN 课题组",
+        key_authors="Professor B (体系结构权威)"
+    )
+
+    with storage._get_connection() as conn:
+        cur = conn.execute("SELECT published_date, organization, key_authors FROM processed_papers WHERE paper_id = ?", (paper_id,))
+        row = cur.fetchone()
+        assert row is not None
+        assert row["published_date"] == "2024-01-20"
+        assert row["organization"] == "清华大学 · PACMAN 课题组"
+        assert row["key_authors"] == "Professor B (体系结构权威)"
+
+
+def test_scholar_fetcher_heuristics():
+    """测试 ScholarFetcher 的域名机构反解与 arXiv 日期解析."""
+    org1 = ScholarFetcher._extract_affiliation_from_text("Emails: user@tsinghua.edu.cn, user2@cs.stanford.edu")
+    assert "清华大学" in org1
+    assert "Stanford" in org1
+
+    date_extracted = ScholarFetcher._extract_date_from_arxiv_id("2403.01234")
+    assert date_extracted == "2024-03"

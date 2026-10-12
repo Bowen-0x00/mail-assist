@@ -199,7 +199,12 @@ class CommandHandler:
             model_arg = parts[1].strip() if len(parts) > 1 else ""
             return self._cmd_llm_model(model_arg)
 
-        if first_token in ("last", "latest") or (first_token.isalnum() and len(first_token) >= 8 and not any('\u4e00' <= c <= '\u9fff' for c in first_token)) or first_token.isdigit():
+        is_id_token = (
+            bool(re.match(r'^[a-zA-Z0-9_\.\-]+$', first_token))
+            and len(first_token) >= 6
+            and not any('\u4e00' <= c <= '\u9fff' for c in first_token)
+        )
+        if first_token in ("last", "latest") or is_id_token:
             target = first_token
             question = parts[1].strip() if len(parts) > 1 else ""
         else:
@@ -210,21 +215,20 @@ class CommandHandler:
         with self.service.storage._get_connection() as conn:
             row = None
             if target in ("last", "latest"):
-                cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, created_at FROM processed_papers WHERE is_notified = 1 ORDER BY created_at DESC LIMIT 1")
+                cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers WHERE is_notified = 1 ORDER BY created_at DESC LIMIT 1")
                 row = cur.fetchone()
                 if not row:
-                    cur = conn.execute("SELECT message_id as id, subject, sender, importance_score as score, summary, '' as body_text, processed_at as created_at FROM processed_emails WHERE is_notified = 1 ORDER BY processed_at DESC LIMIT 1")
+                    cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers ORDER BY created_at DESC LIMIT 1")
                     row = cur.fetchone()
                 if not row:
-                    cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, created_at FROM processed_papers ORDER BY created_at DESC LIMIT 1")
+                    cur = conn.execute("SELECT message_id as id, subject, sender, importance_score as score, summary, '' as body_text, date_str as published_date, '' as organization, '' as key_authors, processed_at as created_at FROM processed_emails WHERE is_notified = 1 ORDER BY processed_at DESC LIMIT 1")
                     row = cur.fetchone()
             else:
-                cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, created_at FROM processed_papers WHERE paper_id = ? OR title LIKE ? ORDER BY created_at DESC LIMIT 1", (target, f"%{target}%"))
+                cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers WHERE paper_id = ? OR paper_id LIKE ? OR title LIKE ? ORDER BY created_at DESC LIMIT 1", (target, f"%{target}%", f"%{target}%"))
                 row = cur.fetchone()
                 if not row:
-                    cur = conn.execute("SELECT message_id as id, subject, sender, importance_score as score, summary, '' as body_text, processed_at as created_at FROM processed_emails WHERE message_id = ? OR subject LIKE ? ORDER BY processed_at DESC LIMIT 1", (target, f"%{target}%"))
+                    cur = conn.execute("SELECT message_id as id, subject, sender, importance_score as score, summary, '' as body_text, date_str as published_date, '' as organization, '' as key_authors, processed_at as created_at FROM processed_emails WHERE message_id = ? OR message_id LIKE ? OR subject LIKE ? ORDER BY processed_at DESC LIMIT 1", (target, f"%{target}%", f"%{target}%"))
                     row = cur.fetchone()
-
         if not row:
             return f"❌ 未在邮件/论文库中找到相关记录 (查询目标: `{target}`)。\n请确认是否有已推送的重要邮件/论文，或发送 `/check` 立即检查！"
 
@@ -234,14 +238,25 @@ class CommandHandler:
         sender = item.get("sender", "未知发件人/作者")
         score = item.get("score", 0)
         ai_summary = item.get("summary", "")
+        org = item.get("organization") or ""
+        key_authors = item.get("key_authors") or ""
+        pub_date = item.get("published_date") or ""
 
         # 查看概况
         if not question or question.lower() == "history":
             hist = self.service.storage.get_chat_history(item_id) if hasattr(self.service.storage, "get_chat_history") else []
+            extra_meta = []
+            if org:
+                extra_meta.append(f"🏛️ 单位/组: {org}")
+            if key_authors:
+                extra_meta.append(f"👑 领衔学者/大佬: {key_authors}")
+            if pub_date:
+                extra_meta.append(f"📅 时间: {pub_date}")
+            meta_str = ("\n" + "\n".join(extra_meta)) if extra_meta else ""
             return (
                 f"📬 **当前选中邮件/论文**\n"
                 f"📌 《{subject}》\n"
-                f"👤 来源: {sender} | 🔥 评分: {score}分\n"
+                f"👤 来源: {sender} | 🔥 评分: {score}分{meta_str}\n"
                 f"💡 AI摘要: {ai_summary}\n\n"
                 f"💬 已有追问历史: {len(hist)} 条消息。\n"
                 f"您可以发送：`/llm 您的追问问题` 与 AI 针对论文/邮件展开深入探讨！"
@@ -252,10 +267,18 @@ class CommandHandler:
         context_parts = [
             f"【邮件/论文主题】: {subject}",
             f"【发件人/作者】: {sender}",
+        ]
+        if org:
+            context_parts.append(f"【发文单位与课题组】: {org}")
+        if key_authors:
+            context_parts.append(f"【领衔学者/核心作者/大佬】: {key_authors}")
+        if pub_date:
+            context_parts.append(f"【发表/发布时间】: {pub_date}")
+        context_parts.extend([
             f"【重要度/学术价值评分】: {score}分",
             f"【前期AI摘要与分析】:\n{ai_summary}",
             f"【邮件正文/论文摘要片段】:\n{item.get('body_text', '')[:5000]}"
-        ]
+        ])
         doc_context = "\n".join(context_parts)
         system_prompt = f"""你是一位专业的学术论文研读与邮件助理。
 请基于以下由【MailAssist】分析的重要邮件或前沿学术论文内容，回答用户的追问。

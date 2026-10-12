@@ -21,7 +21,8 @@ class PaperItem:
     pdf_url: Optional[str] = None
     authors: str = ""
     snippet: str = ""
-
+    published_date: Optional[str] = None
+    organization: Optional[str] = None
 
 @dataclass
 class ParsedEmail:
@@ -191,8 +192,7 @@ class EmailParser:
                 text_content = soup.get_text(separator="\n", strip=True)
 
         # 3. 判定是否为学术论文推送邮件
-        is_academic, papers = cls._extract_academic_content(subject, sender, text_content, html_content)
-
+        is_academic, papers = cls._extract_academic_content(subject, sender, text_content, html_content, date_str)
         return ParsedEmail(
             message_id=message_id,
             subject=subject,
@@ -208,7 +208,7 @@ class EmailParser:
 
     @classmethod
     def _extract_academic_content(
-        cls, subject: str, sender: str, text: str, html: str
+        cls, subject: str, sender: str, text: str, html: str, date_str: str = ""
     ) -> Tuple[bool, List[PaperItem]]:
         """检测并抽取邮件中的学术论文条目 (arXiv / Google Scholar / Semantic Scholar 等)."""
         lower_subj = subject.lower()
@@ -221,7 +221,6 @@ class EmailParser:
         papers: List[PaperItem] = []
 
         # 1. 抽取 arXiv 论文条目 (优先从正文匹配 Title 与摘要段落)
-        # arXiv 邮件格式通常包含: Title: ... \n Authors: ...
         arxiv_blocks = re.split(r'------------------------------------------------------------------------------|\\\\', combined_text)
         seen_arxiv = set()
         for block in arxiv_blocks:
@@ -236,6 +235,13 @@ class EmailParser:
                     # 尝试从该 block 提取 Authors
                     m_authors = re.search(r'Authors:\s*(.+?)(?:\r?\n\s*Categories:|\r?\n\s*Comments:|\r?\n\r?\n)', block, re.IGNORECASE | re.DOTALL)
                     authors_str = re.sub(r'\s+', ' ', m_authors.group(1)).strip() if m_authors else ""
+                    # 尝试从该 block 提取 Date
+                    m_date = re.search(r'Date:\s*(.+?)(?:\r?\n|$)', block, re.IGNORECASE)
+                    paper_date = m_date.group(1).strip() if m_date else None
+                    if not paper_date and re.match(r'^2[0-9]{3}\.[0-9]{4,5}', aid):
+                        paper_date = f"20{aid[:2]}-{aid[2:4]}"
+                    if not paper_date and date_str:
+                        paper_date = date_str[:16].strip()
                     # 提取正文摘要作为 snippet
                     snippet = block.strip()[:1500]
                     papers.append(PaperItem(
@@ -245,7 +251,8 @@ class EmailParser:
                         url=f"https://arxiv.org/abs/{aid}",
                         pdf_url=f"https://arxiv.org/pdf/{aid}.pdf",
                         authors=authors_str,
-                        snippet=snippet
+                        snippet=snippet,
+                        published_date=paper_date
                     ))
 
         # 兜底正则扫描
@@ -254,14 +261,15 @@ class EmailParser:
             aid = aid.strip()
             if aid and aid not in seen_arxiv:
                 seen_arxiv.add(aid)
+                fallback_date = f"20{aid[:2]}-{aid[2:4]}" if re.match(r'^2[0-9]{3}\.[0-9]{4,5}', aid) else (date_str[:16].strip() if date_str else None)
                 papers.append(PaperItem(
                     title=f"arXiv:{aid}",
                     paper_id=f"arxiv_{aid}",
                     source="arxiv",
                     url=f"https://arxiv.org/abs/{aid}",
-                    pdf_url=f"https://arxiv.org/pdf/{aid}.pdf"
+                    pdf_url=f"https://arxiv.org/pdf/{aid}.pdf",
+                    published_date=fallback_date
                 ))
-        # 2. 如果包含 HTML，精准结构化解析 Google Scholar 邮件
         if is_scholar and html:
             soup = BeautifulSoup(html, "html.parser")
             # Google Scholar 论文标题严格嵌套在 <h3> 容器中 (避免扫入正文 footer 中的学者个人主页与退订链接)
@@ -339,6 +347,10 @@ class EmailParser:
                     final_pdf_url = pdf_link
                     final_url = real_url
 
+                # 提取年份
+                m_yr = re.search(r'\b(19\d{2}|20\d{2})\b', authors_str)
+                scholar_date = m_yr.group(1) if m_yr else (date_str[:16].strip() if date_str else None)
+
                 if not any(p.paper_id == pid for p in papers):
                     papers.append(PaperItem(
                         title=clean_title,
@@ -347,7 +359,8 @@ class EmailParser:
                         url=final_url,
                         pdf_url=final_pdf_url,
                         authors=authors_str,
-                        snippet=snippet_str
+                        snippet=snippet_str,
+                        published_date=scholar_date
                     ))
         is_academic_detected = bool(is_arxiv or is_scholar or papers)
         return is_academic_detected, papers

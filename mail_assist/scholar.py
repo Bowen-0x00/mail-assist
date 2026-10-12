@@ -21,7 +21,10 @@ class PaperDetail:
     url: str
     pdf_url: Optional[str] = None
     pdf_snippet: str = ""  # 从 PDF 抽取的核心文本 (Intro + Conclusion)
-
+    published_date: Optional[str] = None  # 论文发布/发表时间 (如 2024-03-15)
+    organization: Optional[str] = None    # 发文单位/机构 (如 清华大学 / Stanford / Google DeepMind)
+    research_group: Optional[str] = None  # 课题组/实验室 (如 PACMAN / DAWN / RISELab)
+    key_authors: Optional[str] = None     # 核心作者/大佬/通讯作者/PI
 
 class ScholarFetcher:
     """学术论文内容与 PDF 阅读抽取器."""
@@ -37,6 +40,69 @@ class ScholarFetcher:
             self.session.proxies = {"http": proxy, "https": proxy}
             logger.info(f"[Scholar] 启用代理抓取论文: {proxy}")
 
+    @classmethod
+    def _extract_date_from_arxiv_id(cls, aid: str) -> Optional[str]:
+        """从 arXiv ID (如 2403.12345) 提取年月 (2024-03)."""
+        m = re.search(r'(?:^|[^\d])(2[0-9])([0-1][0-9])\.[0-9]{4,5}', aid)
+        if m:
+            return f"20{m.group(1)}-{m.group(2)}"
+        return None
+
+    @classmethod
+    def _extract_affiliation_from_text(cls, text: str) -> Optional[str]:
+        """从论文前两页正文、邮箱后缀或机构关键词中启发式识别发文单位."""
+        if not text:
+            return None
+        lower = text.lower()
+        domain_map = [
+            ("google.com", "Google / DeepMind"),
+            ("deepmind.com", "Google DeepMind"),
+            ("meta.com", "Meta FAIR"),
+            ("microsoft.com", "Microsoft Research"),
+            ("nvidia.com", "NVIDIA Research"),
+            ("openai.com", "OpenAI"),
+            ("apple.com", "Apple"),
+            ("amazon.com", "Amazon AWS"),
+            ("intel.com", "Intel Labs"),
+            ("amd.com", "AMD Research"),
+            ("tsinghua.edu.cn", "清华大学"),
+            ("pku.edu.cn", "北京大学"),
+            ("sjtu.edu.cn", "上海交通大学"),
+            ("zju.edu.cn", "浙江大学"),
+            ("fudan.edu.cn", "复旦大学"),
+            ("ustc.edu.cn", "中国科学技术大学"),
+            ("ict.ac.cn", "中科院计算所"),
+            ("iscas.ac.cn", "中科院软件所"),
+            ("stanford.edu", "Stanford University"),
+            ("berkeley.edu", "UC Berkeley"),
+            ("mit.edu", "MIT"),
+            ("cmu.edu", "Carnegie Mellon University"),
+            ("ethz.ch", "ETH Zurich"),
+            ("epfl.ch", "EPFL"),
+            ("illinois.edu", "UIUC"),
+            ("utexas.edu", "UT Austin"),
+            ("umich.edu", "University of Michigan"),
+            ("cornell.edu", "Cornell University"),
+            ("princeton.edu", "Princeton University"),
+            ("harvard.edu", "Harvard University"),
+            ("washington.edu", "University of Washington"),
+            ("uw.edu", "University of Washington"),
+            ("ucsd.edu", "UC San Diego"),
+            ("ucla.edu", "UCLA"),
+            ("gatech.edu", "Georgia Tech"),
+            ("purdue.edu", "Purdue University"),
+            ("wisc.edu", "UW-Madison"),
+            ("columbia.edu", "Columbia University"),
+            ("yale.edu", "Yale University"),
+        ]
+        found_orgs = []
+        for domain, org_name in domain_map:
+            if domain in lower:
+                found_orgs.append(org_name)
+        if found_orgs:
+            return " / ".join(list(dict.fromkeys(found_orgs))[:2])
+        return None
+
     def get_paper_detail(
         self,
         paper_id: str,
@@ -45,7 +111,9 @@ class ScholarFetcher:
         url: str,
         pdf_url: Optional[str] = None,
         snippet: str = "",
-        authors: str = ""
+        authors: str = "",
+        published_date: Optional[str] = None,
+        organization: Optional[str] = None
     ) -> PaperDetail:
         """根据论文标识或来源综合抓取论文详情与核心正文."""
         # 快速防护：若识别出学者主页链接，直接标记拦截，不发起昂贵的外部检索
@@ -65,9 +133,17 @@ class ScholarFetcher:
         if clean_aid:
             detail = self.fetch_arxiv_metadata(clean_aid)
             if detail:
+                if not detail.published_date and published_date:
+                    detail.published_date = published_date
+                if not detail.organization and organization:
+                    detail.organization = organization
                 if detail.pdf_url:
                     pdf_snip = self.download_and_extract_pdf_sections(detail.pdf_url, f"arxiv_{clean_aid}")
                     detail.pdf_snippet = pdf_snip
+                    if not detail.organization:
+                        inferred_org = self._extract_affiliation_from_text(pdf_snip)
+                        if inferred_org:
+                            detail.organization = inferred_org
                 return detail
 
         # 清洗可能存在的 [PDF] / [HTML] 标记后检索 Semantic Scholar
@@ -77,13 +153,23 @@ class ScholarFetcher:
             # 若 Semantic Scholar 摘要为空，回退使用邮件自带的 snippet
             if not detail.abstract and snippet:
                 detail.abstract = snippet
+            if not detail.published_date and published_date:
+                detail.published_date = published_date
+            if not detail.organization and organization:
+                detail.organization = organization
             if detail.pdf_url:
                 pdf_snip = self.download_and_extract_pdf_sections(detail.pdf_url, f"scholar_{paper_id}")
                 detail.pdf_snippet = pdf_snip
+                if not detail.organization:
+                    inferred_org = self._extract_affiliation_from_text(pdf_snip)
+                    if inferred_org:
+                        detail.organization = inferred_org
             return detail
 
         # 最低兜底：保留邮件内自带的 authors 与 snippet
         parsed_authors = [a.strip() for a in authors.split(",") if a.strip()] if isinstance(authors, str) and authors else []
+        fallback_date = published_date or (self._extract_date_from_arxiv_id(paper_id) if "arxiv" in paper_id.lower() else None)
+        fallback_org = organization or self._extract_affiliation_from_text(snippet)
         return PaperDetail(
             paper_id=paper_id,
             title=clean_title,
@@ -91,16 +177,17 @@ class ScholarFetcher:
             source=source,
             abstract=snippet or "",
             url=url,
-            pdf_url=pdf_url
+            pdf_url=pdf_url,
+            published_date=fallback_date,
+            organization=fallback_org
         )
-
     def _clean_arxiv_id(self, raw_id: str) -> Optional[str]:
         """清洗提取标准 arXiv ID (如 2403.12345)."""
         m = re.search(r'(2[0-9]{3}\.[0-9]{4,5}(?:v[0-9]+)?)', raw_id)
         return m.group(1) if m else None
 
     def fetch_arxiv_metadata(self, arxiv_id: str) -> Optional[PaperDetail]:
-        """调用 arXiv 官方 API 获取标准元数据与摘要."""
+        """调用 arXiv 官方 API 获取标准元数据、发布时间与机构."""
         # 移除版本号 (如 v1, v2) 请求更准确
         clean_id = re.sub(r'v[0-9]+$', '', arxiv_id)
         api_url = f"http://export.arxiv.org/api/query?id_list={clean_id}"
@@ -112,28 +199,48 @@ class ScholarFetcher:
                 return None
 
             root = ET.fromstring(resp.content)
-            # Atom namespace
-            ns = {"atom": "http://www.w3.org/2005/Atom"}
+            # Atom & arXiv namespaces
+            ns = {
+                "atom": "http://www.w3.org/2005/Atom",
+                "arxiv": "http://arxiv.org/schemas/atom"
+            }
             entry = root.find("atom:entry", ns)
             if entry is None:
                 return None
 
             title_elem = entry.find("atom:title", ns)
             summary_elem = entry.find("atom:summary", ns)
+            pub_elem = entry.find("atom:published", ns)
             
             title = re.sub(r'\s+', ' ', title_elem.text).strip() if title_elem is not None and title_elem.text else f"arXiv:{arxiv_id}"
             abstract = re.sub(r'\s+', ' ', summary_elem.text).strip() if summary_elem is not None and summary_elem.text else ""
+            
+            published_date = None
+            if pub_elem is not None and pub_elem.text:
+                published_date = pub_elem.text.strip()[:10]
+            if not published_date:
+                published_date = self._extract_date_from_arxiv_id(arxiv_id)
 
             authors = []
+            affils = []
             for a in entry.findall("atom:author", ns):
                 name_elem = a.find("atom:name", ns)
                 if name_elem is not None and name_elem.text:
                     authors.append(name_elem.text.strip())
+                aff_elem = a.find("arxiv:affiliation", ns)
+                if aff_elem is None:
+                    for child in a:
+                        if child.tag.endswith("affiliation") and child.text:
+                            affils.append(child.text.strip())
+                elif aff_elem.text:
+                    affils.append(aff_elem.text.strip())
+
+            organization = " / ".join(dict.fromkeys(affils)) if affils else None
 
             pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
             abs_url = f"https://arxiv.org/abs/{arxiv_id}"
 
-            logger.info(f"[Scholar] 成功获取 arXiv 论文: {title[:50]}...")
+            logger.info(f"[Scholar] 成功获取 arXiv 论文: {title[:50]}... (时间: {published_date})")
             return PaperDetail(
                 paper_id=f"arxiv_{arxiv_id}",
                 title=title,
@@ -141,14 +248,16 @@ class ScholarFetcher:
                 source="arxiv",
                 abstract=abstract,
                 url=abs_url,
-                pdf_url=pdf_url
+                pdf_url=pdf_url,
+                published_date=published_date,
+                organization=organization
             )
         except Exception as e:
             logger.warning(f"[Scholar] 抓取 arXiv 元数据异常 ({arxiv_id}): {e}")
             return None
 
     def fetch_semantic_scholar_metadata(self, title: str) -> Optional[PaperDetail]:
-        """通过 Semantic Scholar 免费 API 检索论文摘要."""
+        """通过 Semantic Scholar 免费 API 检索论文摘要、发布时间与机构."""
         if not title or len(title) < 10:
             return None
 
@@ -158,7 +267,7 @@ class ScholarFetcher:
         params = {
             "query": clean_title,
             "limit": 1,
-            "fields": "title,abstract,authors,url,openAccessPdf,tldr"
+            "fields": "title,abstract,authors,url,openAccessPdf,tldr,publicationDate,year,venue,authors.affiliations"
         }
 
         try:
@@ -179,6 +288,17 @@ class ScholarFetcher:
                 abstract = f"[TLDR]: {tldr}\n\n{abstract}"
 
             authors = [a.get("name", "") for a in p.get("authors", []) if a.get("name")]
+            
+            affils = []
+            for a in p.get("authors", []):
+                for aff in a.get("affiliations", []):
+                    if isinstance(aff, str) and aff.strip():
+                        affils.append(aff.strip())
+                    elif isinstance(aff, dict) and aff.get("name"):
+                        affils.append(aff.get("name").strip())
+            organization = " / ".join(dict.fromkeys(affils)) if affils else None
+
+            published_date = p.get("publicationDate") or (str(p.get("year")) if p.get("year") else None)
             paper_url = p.get("url") or f"https://scholar.google.com/scholar?q={urllib.parse.quote(clean_title)}"
             
             oa = p.get("openAccessPdf") or {}
@@ -191,7 +311,9 @@ class ScholarFetcher:
                 source="scholar",
                 abstract=abstract,
                 url=paper_url,
-                pdf_url=pdf_url
+                pdf_url=pdf_url,
+                published_date=published_date,
+                organization=organization
             )
         except Exception as e:
             logger.debug(f"[Scholar] Semantic Scholar 查询跳过 ({clean_title[:30]}): {e}")

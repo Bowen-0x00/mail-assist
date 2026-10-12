@@ -141,14 +141,20 @@ class LLMClient:
         if match:
             text = match.group(1).strip()
         try:
-            return json.loads(text)
+            return json.loads(text, strict=False)
         except json.JSONDecodeError:
             # 尝试提取首个花括号对
             brace_match = re.search(r'\{[\s\S]*\}', text)
             if brace_match:
+                candidate = brace_match.group(0)
                 try:
-                    return json.loads(brace_match.group(0))
+                    return json.loads(candidate, strict=False)
                 except Exception:
-                    pass
+                    # 去除多余尾部逗号等常见格式瑕疵
+                    cleaned = re.sub(r',\s*([\}\]])', r'\1', candidate)
+                    try:
+                        return json.loads(cleaned, strict=False)
+                    except Exception:
+                        pass
             logger.warning(f"[LLM] 无法将模型响应解析为合法 JSON: {text[:150]}...")
             return {}

@@ -165,9 +165,10 @@ class MailAssistService:
                 url=p_item.url,
                 pdf_url=p_item.pdf_url,
                 snippet=p_item.snippet,
-                authors=p_item.authors
+                authors=p_item.authors,
+                published_date=p_item.published_date,
+                organization=p_item.organization
             )
-
             # Agent 智能评估
             res: ScholarAnalysisResult = self.scholar_agent.evaluate_paper(detail)
             logger.info(f"[Paper] 《{res.title[:30]}...》相关度评分: {res.relevance_score} (阈值: {self.cfg.app.scholar_score_threshold})")
@@ -185,6 +186,12 @@ class MailAssistService:
 
 
             paper_notified = False
+            org_display = res.organization or "未知机构"
+            if res.research_group and res.research_group not in ("无", "未知", "未知课题组"):
+                org_display = f"{org_display} · {res.research_group}"
+            big_names = res.key_authors or (", ".join(detail.authors[:3]) if detail.authors else "未指定")
+            pub_date = res.published_date or "近期"
+
             if res.need_notify:
                 from .config import is_in_quiet_hours
                 if is_in_quiet_hours(self.cfg.app.quiet_hours):
@@ -201,15 +208,23 @@ class MailAssistService:
                         pdf_url=res.pdf_url or "",
                         relevance_score=res.relevance_score,
                         is_notified=False,
-                        analysis=f"{res.core_contribution} | {res.relevance_reason}"
+                        analysis=f"{res.core_contribution} | {res.relevance_reason}",
+                        published_date=pub_date,
+                        organization=org_display,
+                        key_authors=big_names
                     )
 
                     paper_ref = res.paper_id[:12]
                     title = f"📚 论文推荐({res.relevance_score}分) [ID:{paper_ref}]: {res.title[:25]}"
-                    summary = f"匹配度: 🔥 {res.relevance_score}分 | 来源: {detail.source}"
-                    details = f"<b>💡 核心贡献</b>: {res.core_contribution}<br/>" \
-                              f"<b>🛠️ 方法亮点</b>: {res.method_highlight}<br/>" \
-                              f"<b>🎯 启发价值</b>: {res.relevance_reason}"
+                    summary = f"🔥 {res.relevance_score}分 | {org_display} | {pub_date}"
+                    details = (
+                        f"<b>🏛️ 发文单位</b>: {org_display}<br/>"
+                        f"<b>👑 领衔学者</b>: {big_names}<br/>"
+                        f"<b>📅 发布时间</b>: {pub_date}<br/>"
+                        f"<b>💡 核心贡献</b>: {res.core_contribution}<br/>"
+                        f"<b>🛠️ 方法亮点</b>: {res.method_highlight}<br/>"
+                        f"<b>🎯 启发价值</b>: {res.relevance_reason}"
+                    )
                     if res.tags:
                         details += f"<br/><div class=\"gray\">标签: {' '.join(res.tags)}</div>"
                     details += f"<br/><div class=\"gray\">💬 追问提示: 回复 /llm {paper_ref} 您的提问 或 /llm 提问</div>"
@@ -222,6 +237,9 @@ class MailAssistService:
                     md_content = f"""### 📚 发现高相关学术论文推荐 [ID: {paper_ref}]
 **论文**: {res.title}
 **匹配度**: 🔥 **{res.relevance_score} 分** {tags_str}
+**发文单位**: 🏛️ {org_display}
+**领衔学者**: 👑 {big_names}
+**发布时间**: 📅 {pub_date}
 > **💡 核心创新**: {res.core_contribution}
 > **🛠️ 方法亮点**: {res.method_highlight}
 > **🎯 与我启发**: {res.relevance_reason}
@@ -244,8 +262,6 @@ class MailAssistService:
                         with self.storage._get_connection() as conn:
                             conn.execute("UPDATE processed_papers SET is_notified = 1 WHERE paper_id = ?", (res.paper_id,))
                             conn.commit()
-                    if paper_notified:
-                        notified_any = True
 
             self.storage.record_paper(
                 paper_id=res.paper_id,
@@ -257,7 +273,10 @@ class MailAssistService:
                 pdf_url=res.pdf_url or "",
                 relevance_score=res.relevance_score,
                 is_notified=paper_notified,
-                analysis=f"{res.core_contribution} | {res.relevance_reason}"
+                analysis=f"{res.core_contribution} | {res.relevance_reason}",
+                published_date=pub_date,
+                organization=org_display,
+                key_authors=big_names
             )
 
         # 记录邮件本身

@@ -54,10 +54,17 @@ def test_scholar_agent(service: MailAssistService):
         source="arxiv",
         abstract="Large language model (LLM) inference suffers from severe memory-wall bottlenecks and high I/O complexity due to autoregressive decoding and KV cache movement. In this paper, we propose CXL-PIM, an innovative near-memory computing architecture coupled with CXL.mem protocol. We design a specialized vector processing unit integrated inside CXL memory controllers to offload attention GEMV kernels, significantly reducing host-device I/O traffic by 4.8x and achieving 3.2x speedup compared to standard GPU baselines.",
         url="https://arxiv.org/abs/2405.99999",
-        pdf_url="https://arxiv.org/pdf/2405.99999.pdf"
+        pdf_url="https://arxiv.org/pdf/2405.99999.pdf",
+        published_date="2026-05-18",
+        organization="UC Berkeley / ETH Zurich",
+        research_group="RISELab / SAFARI",
+        key_authors="David Patterson (图灵奖得主, 体系结构宗师), Onur Mutlu (ACM/IEEE Fellow)"
     )
     res = service.scholar_agent.evaluate_paper(fake_paper)
     logger.info(f"论文评分结果: 相关度={res.relevance_score}, 需通知={res.need_notify}")
+    logger.info(f"发文单位与课题组: {res.organization}{(' · ' + res.research_group) if res.research_group else ''}")
+    logger.info(f"领衔学者/大佬: {res.key_authors}")
+    logger.info(f"发布时间: {res.published_date}")
     logger.info(f"核心贡献: {res.core_contribution}")
     logger.info(f"与我启发: {res.relevance_reason}")
 
@@ -65,8 +72,8 @@ def test_scholar_agent(service: MailAssistService):
         message_id="test_scholar_email_001",
         subject="arXiv.org daily alert: cs.AI update",
         sender="no-reply@arxiv.org",
-        date_str="Mon, 14 Sep 2026 08:00:00 +0800",
-        text_content="ReAct: Synergizing Reasoning and Acting in Language Models",
+        date_str="Mon, 18 May 2026 08:00:00 +0800",
+        text_content="CXL-PIM: A High-Throughput Near-Memory Computing Accelerator for Generative LLMs",
         html_content="",
         is_academic=True,
         papers=[PaperItem(
@@ -74,11 +81,13 @@ def test_scholar_agent(service: MailAssistService):
             paper_id=fake_paper.paper_id,
             source="arxiv",
             url=fake_paper.url,
-            pdf_url=fake_paper.pdf_url
+            pdf_url=fake_paper.pdf_url,
+            authors=", ".join(fake_paper.authors),
+            published_date=fake_paper.published_date,
+            organization=fake_paper.organization
         )]
     )
     service._handle_academic_email("模拟学术推送", fake_email)
-
 
 def test_task_agent(service: MailAssistService):
     """测试重要邮件事务识别 Agent (模拟紧急通知)."""
