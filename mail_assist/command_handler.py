@@ -97,7 +97,7 @@ class CommandHandler:
 • `/llm <ID> <问题>`: 追问指定 ID 邮件 (如 `/llm 5 ...`)
 • `/llm history`: 查看最新邮件概况与已有追问历史
 • `/llm model`: 查看大模型连接状态与推荐模型列表
-• `/llm model <模型名称>`: 切换当前大模型 (如 `/llm model gemini-3.1-pro-preview`)
+• `/llm model <模型名称>`: 切换当前大模型 (如 `/llm model gemini-3.8-flash`)
 🔹 **服务与检查**:
 • `/check` 或 `查邮件`: 立即触发一次全邮箱检查
 • `/status` 或 `状态`: 查看当前配置、免打扰与各邮箱范围
@@ -215,19 +215,19 @@ class CommandHandler:
         with self.service.storage._get_connection() as conn:
             row = None
             if target in ("last", "latest"):
-                cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers WHERE is_notified = 1 ORDER BY created_at DESC LIMIT 1")
+                cur = conn.execute("SELECT 'papers' as item_source, paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers WHERE is_notified = 1 ORDER BY created_at DESC LIMIT 1")
                 row = cur.fetchone()
                 if not row:
-                    cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers ORDER BY created_at DESC LIMIT 1")
+                    cur = conn.execute("SELECT 'papers' as item_source, paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers ORDER BY created_at DESC LIMIT 1")
                     row = cur.fetchone()
                 if not row:
-                    cur = conn.execute("SELECT message_id as id, subject, sender, importance_score as score, summary, '' as body_text, date_str as published_date, '' as organization, '' as key_authors, processed_at as created_at FROM processed_emails WHERE is_notified = 1 ORDER BY processed_at DESC LIMIT 1")
+                    cur = conn.execute("SELECT 'mail' as item_source, message_id as id, subject, sender, importance_score as score, summary, '' as body_text, date_str as published_date, '' as organization, '' as key_authors, processed_at as created_at FROM processed_emails WHERE is_notified = 1 ORDER BY processed_at DESC LIMIT 1")
                     row = cur.fetchone()
             else:
-                cur = conn.execute("SELECT paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers WHERE paper_id = ? OR paper_id LIKE ? OR title LIKE ? ORDER BY created_at DESC LIMIT 1", (target, f"%{target}%", f"%{target}%"))
+                cur = conn.execute("SELECT 'papers' as item_source, paper_id as id, title as subject, authors as sender, relevance_score as score, analysis as summary, abstract as body_text, published_date, organization, key_authors, created_at FROM processed_papers WHERE paper_id = ? OR paper_id LIKE ? OR title LIKE ? ORDER BY created_at DESC LIMIT 1", (target, f"%{target}%", f"%{target}%"))
                 row = cur.fetchone()
                 if not row:
-                    cur = conn.execute("SELECT message_id as id, subject, sender, importance_score as score, summary, '' as body_text, date_str as published_date, '' as organization, '' as key_authors, processed_at as created_at FROM processed_emails WHERE message_id = ? OR message_id LIKE ? OR subject LIKE ? ORDER BY processed_at DESC LIMIT 1", (target, f"%{target}%", f"%{target}%"))
+                    cur = conn.execute("SELECT 'mail' as item_source, message_id as id, subject, sender, importance_score as score, summary, '' as body_text, date_str as published_date, '' as organization, '' as key_authors, processed_at as created_at FROM processed_emails WHERE message_id = ? OR message_id LIKE ? OR subject LIKE ? ORDER BY processed_at DESC LIMIT 1", (target, f"%{target}%", f"%{target}%"))
                     row = cur.fetchone()
         if not row:
             return f"❌ 未在邮件/论文库中找到相关记录 (查询目标: `{target}`)。\n请确认是否有已推送的重要邮件/论文，或发送 `/check` 立即检查！"
@@ -300,16 +300,8 @@ class CommandHandler:
                 messages.append({"role": r, "content": c})
         messages.append({"role": "user", "content": question})
 
-        client = self.service.llm.client
-        model = self.service.llm.config.model
         try:
-            resp = client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=0.3,
-                max_tokens=800
-            )
-            ans = resp.choices[0].message.content.strip()
+            ans = self.service.llm.chat_text(messages, agent=item["item_source"] == "papers")
             if hasattr(self.service.storage, "add_chat_message"):
                 self.service.storage.add_chat_message(item_id, from_user, "user", question)
                 self.service.storage.add_chat_message(item_id, from_user, "assistant", ans)
@@ -326,6 +318,10 @@ class CommandHandler:
         if not model_arg or model_arg.lower() in ("status", "check", "list", "状态"):
             ok, cost_or_err = self.service.llm.test_model(self.service.llm.config.model)
             status_badge = f"🟢 连通正常 (响应耗时: {cost_or_err})" if ok else f"🔴 异常 ({cost_or_err})"
+            try:
+                model_list = "\n".join(f"• `{name}`" for name in self.service.llm.available_models())
+            except Exception:
+                model_list = "模型目录暂不可用"
 
             return (
                 "🤖 **MailAssist 大模型状态看板**\n"
@@ -333,14 +329,10 @@ class CommandHandler:
                 f"📌 当前主模型: `{self.service.llm.config.model}`\n"
                 f"⚡ 实时连通性: {status_badge}\n"
                 f"🌐 接口地址: `{self.service.llm.config.base_url}`\n\n"
-                "📋 **常用候选模型**:\n"
-                "• `gemini-3.1-pro-preview` (推荐：稳定、速度快)\n"
-                "• `gemini-3.6-flash`\n"
-                "• `gemini-3.8-flash`\n"
-                "• `deepseek-chat`\n\n"
+                f"📋 **账号模型目录**:\n{model_list}\n\n"
                 "💡 **切换模型命令**:\n"
                 "发送：`/llm model <模型名称>`\n"
-                "例如：`/llm model gemini-3.1-pro-preview`"
+                "例如：`/llm model gemini-3.8-flash`"
             )
 
         target_model = model_arg.strip()

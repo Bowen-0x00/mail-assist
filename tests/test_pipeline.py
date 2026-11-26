@@ -81,6 +81,7 @@ Authors: John Doe, Jane Smith
 
 def test_task_agent_heuristic():
     cfg = ConfigManager()
+    cfg.llm.api_key = ""
     llm = LLMClient(cfg.llm)
     agent = TaskAgent(llm, min_score_threshold=3)
 
@@ -203,39 +204,27 @@ This is the abstract text describing the accelerator.
     assert "John Smith" in paper.authors
 
 
-def test_scholar_agent_organization_and_key_authors_heuristic():
-    """测试 ScholarAgent 启发式评估对发文单位、课题组、领衔学者/大佬及时间的识别与输出."""
+def test_scholar_agent_does_not_issue_a_heuristic_score_after_model_failure():
     from mail_assist.config import UserProfile
     from mail_assist.scholar import PaperDetail
 
-    cfg = ConfigManager()
-    llm = LLMClient(cfg.llm)
-    profile = UserProfile(
-        research_topics=["计算机体系结构", "AI 加速器"],
-        keywords=["Near-Memory", "Accelerator", "CXL"],
-        exclude_topics=[]
-    )
-    agent = ScholarAgent(llm, profile, score_threshold=65)
+    class FailedModel:
+        last_error = "provider unavailable"
 
+        def is_configured(self):
+            return True
+
+        def chat_json(self, system_prompt, user_prompt, *, agent=False):
+            return None
+
+    agent = ScholarAgent(FailedModel(), UserProfile(research_topics=["CXL"], keywords=["CXL"], exclude_topics=[]))
     paper = PaperDetail(
-        paper_id="arxiv_2405.12345",
-        title="CXL Near-Memory Computing Accelerator for LLMs",
-        authors=["Alex Chen", "Bob Wang", "David Patterson"],
-        source="arxiv",
-        abstract="We design a CXL accelerator for Near-Memory computing in AI systems.",
+        paper_id="arxiv_2405.12345", title="CXL Near-Memory Computing",
+        authors=["Researcher"], source="arxiv", abstract="CXL accelerator",
         url="https://arxiv.org/abs/2405.12345",
-        published_date="2024-05",
-        organization="UC Berkeley",
-        research_group="RISELab"
     )
-    res = agent._heuristic_evaluate(paper)
-    assert res.relevance_score >= 65
-    assert res.need_notify
-    assert res.organization == "UC Berkeley"
-    assert res.research_group == "RISELab"
-    assert res.published_date == "2024-05"
-    assert "David Patterson" in res.key_authors
-    assert "Alex Chen" in res.key_authors
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        agent.evaluate_paper(paper)
 
 
 def test_storage_paper_new_fields_and_persistence(temp_env):

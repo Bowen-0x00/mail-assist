@@ -61,7 +61,7 @@
 | :--- | :--- | :--- | :--- |
 | **`/status`** | `状态` | **实时探测**大模型连通性与知乎 Cookie 状态看板 | 发送 `/status` |
 | **`/llm model`** | `模型` | 查看大模型当前主模型与常用候选列表 | 发送 `/llm model` |
-| **`/llm model <模型名>`** | - | **热切换并持久化大模型** (支持连通性预检) | 发送 `/llm model gemini-3.1-pro-preview` |
+| **`/llm model <模型名>`** | - | **热切换并持久化大模型** (支持连通性预检) | 发送 `/llm model gemini-3.8-flash` |
 | **`/llm <问题>`** | - | 对最新捕获的邮件/学术论文发起深度多轮追问 | 发送 `/llm 这篇论文的核心创新点是什么？` |
 | **`/cookie <Cookie>`** | `更新知乎` | **免登录服务器，直接在微信热更新知乎 Cookie** | 发送 `/cookie _xsrf=...` |
 | **`/check`** | `查邮件` | 立即触发一次所有邮箱拉取与 AI 评估 | 发送 `/check` |
@@ -96,7 +96,9 @@ cp config/config.example.yaml config/config.yaml
    - 方式 A（推荐）：免认证企业微信应用（填入 `corp_id`、`agent_id`、`corp_secret`）。
    - 方式 B：PushPlus 个人微信直推（填入 `pushplus_token`）。
 2. **大语言模型（LLM）**：
-   - 支持 DeepSeek、OpenAI、Kimi、Claude 等兼容接口，填入 `base_url` 与 `api_key`。
+   - 先部署 wechat_obsidian 的 `wehub_llm` 网关。普通邮件分析与追问使用 `base_url: http://127.0.0.1:18890/v1` 直接请求；论文评估和论文追问使用 `agent_base_url: http://127.0.0.1:18890/agent/v1`，以 high 推理调用只读历史检索工具。默认模型 `gemini-3.8-flash`；OAuth 只保存在网关，业务密钥由 `LLM_GATEWAY_KEY` 环境变量提供（systemd 模板已加载共享文件）。论文 agent 失败时不生成关键词降级评分或通知，保留待重试。
+   - 上游当前恢复为原 OpenAI-compatible API；Antigravity OAuth 配置保留。通过共享网关私有的 `data/llm-upstream.env` 切换后端，无需改动邮件直调或论文 high agent 路由。
+   - 研究 Agent 使用完整的非流式工具调用响应，保留 high 推理、历史检索及 `submit_analysis` 交付。上游错误或输出截断会保留真实原因，不再被“未提交结构化结果”遮盖；失败仍不写入论文评分或发送推荐通知，留待正常轮询重试。
 3. **邮箱账户**：
    - 开启邮箱的 IMAP 服务，填入用户名与授权码（非邮箱登录密码）。
 

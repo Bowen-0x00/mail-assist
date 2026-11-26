@@ -61,7 +61,7 @@ It simultaneously listens to multiple email accounts (Gmail, QQ Mail, 163 Mail, 
 | :--- | :--- | :--- | :--- |
 | **`/status`** | `状态` | **Live probe** of LLM connectivity & Zhihu Cookie health | `/status` |
 | **`/llm model`** | `模型` | View active LLM model and recommended candidates | `/llm model` |
-| **`/llm model <Name>`**| - | **Hot-switch active model** with pre-flight connection test | `/llm model gemini-3.1-pro-preview` |
+| **`/llm model <Name>`**| - | **Hot-switch active model** with pre-flight connection test | `/llm model gemini-3.8-flash` |
 | **`/llm <question>`** | - | Multi-turn conversational follow-up on latest email/paper | `/llm What is the methodology highlight?` |
 | **`/cookie <Cookie>`** | `更新知乎` | **Hot-update Zhihu cookie** across projects from WeChat | `/cookie _xsrf=...` |
 | **`/check`** | `查邮件` | Trigger an immediate round of email fetch and AI analysis | `/check` |
@@ -95,7 +95,9 @@ Edit `config/config.yaml`:
    - Option A (Recommended): Enterprise WeChat self-built app (fill in `corp_id`, `agent_id`, `corp_secret`).
    - Option B: PushPlus direct personal push (fill in `pushplus_token`).
 2. **LLM Provider**:
-   - Supports any OpenAI-compatible API (DeepSeek, OpenAI, Kimi, Claude, etc.). Fill in `base_url` and `api_key`.
+   - Deploy wechat_obsidian's `wehub_llm` gateway first. Ordinary email analysis/follow-ups use direct `base_url: http://127.0.0.1:18890/v1`; paper evaluation/follow-ups use `agent_base_url: http://127.0.0.1:18890/agent/v1` with high reasoning and read-only history tools. Default model: `gemini-3.8-flash`. OAuth stays in the gateway; the local key comes from `LLM_GATEWAY_KEY` (loaded by the systemd template). Failed paper analysis does not produce heuristic scores or notifications and remains pending for retry.
+   - The previous OpenAI-compatible API is active again; Antigravity OAuth remains configured. Switch upstreams using the gateway's private `data/llm-upstream.env`, without changing direct-email or high paper-agent routes.
+   - Research agents consume complete non-streaming tool-call responses while retaining high reasoning, history retrieval, and `submit_analysis`. Provider failures and truncation preserve their original causes instead of being hidden by a missing-submission error. Failed analyses still produce no paper scores or recommendation notifications and remain pending for the normal polling cycle.
 3. **Mailboxes**:
    - Enable IMAP on your email provider and fill in your username and authorization code / app password.
 

@@ -1,6 +1,7 @@
 [Unit]
 Description=MailAssist - Intelligent Email Monitor & WeChat Notifier Agent
-After=network.target
+After=network.target wehub_llm.service
+Wants=wehub_llm.service
 
 [Service]
 Type=simple
@@ -10,6 +11,7 @@ ExecStart=/root/mail_assist/venv/bin/python run.py
 Restart=always
 RestartSec=10
 Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/root/wechat_obsidian/data/llm-gateway.env
 
 [Install]
 WantedBy=multi-user.target

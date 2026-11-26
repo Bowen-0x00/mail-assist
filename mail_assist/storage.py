@@ -196,7 +196,7 @@ class Storage:
             cur.execute("""
             SELECT role, content FROM email_chat_history
             WHERE email_id = ?
-            ORDER BY id ASC
+            ORDER BY id DESC
             LIMIT ?
             """, (str(email_id), limit))
-            return [{"role": r["role"], "content": r["content"]} for r in cur.fetchall()]
+            return [{"role": r["role"], "content": r["content"]} for r in reversed(cur.fetchall())]

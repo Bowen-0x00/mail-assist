@@ -57,8 +57,11 @@ class NotifyConfig:
 class LLMConfig:
     base_url: str
     api_key: str
-    model: str = "deepseek-chat"
+    model: str = "default"
     temperature: float = 0.2
+    agent_base_url: str = "http://127.0.0.1:18890/agent/v1"
+    timeout: float = 50.0
+    agent_timeout: float = 250.0
 
 
 @dataclass
@@ -121,10 +124,13 @@ class ConfigManager:
         # 2. LLM 配置
         lc = raw.get("llm", {})
         self.llm = LLMConfig(
-            base_url=str(lc.get("base_url", "https://api.deepseek.com/v1")),
-            api_key=str(lc.get("api_key", "")),
-            model=str(lc.get("model", "deepseek-chat")),
-            temperature=float(lc.get("temperature", 0.2))
+            base_url=str(lc.get("base_url", "http://127.0.0.1:18890/v1")),
+            api_key=os.environ.get("LLM_GATEWAY_KEY") or str(lc.get("api_key", "")),
+            model=str(lc.get("model", "default")),
+            temperature=float(lc.get("temperature", 0.2)),
+            agent_base_url=str(lc.get("agent_base_url", "http://127.0.0.1:18890/agent/v1")),
+            timeout=float(lc.get("timeout", 50.0)),
+            agent_timeout=float(lc.get("agent_timeout", 250.0)),
         )
 
         # 3. 邮箱列表

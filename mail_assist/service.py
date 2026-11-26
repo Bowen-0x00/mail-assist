@@ -152,6 +152,7 @@ class MailAssistService:
         logger.info(f"[{mailbox_name}] 检测到学术论文邮件，包含 {len(email.papers)} 篇待阅论文")
         
         notified_any = False
+        failed_any = False
         # 逐篇获取并阅读评估 (限制每次最多深度评估 5 篇，避免过载)
         for p_item in email.papers[:5]:
             if self.storage.is_paper_processed(p_item.paper_id):
@@ -170,19 +171,18 @@ class MailAssistService:
                 organization=p_item.organization
             )
             # Agent 智能评估
-            res: ScholarAnalysisResult = self.scholar_agent.evaluate_paper(detail)
-            logger.info(f"[Paper] 《{res.title[:30]}...》相关度评分: {res.relevance_score} (阈值: {self.cfg.app.scholar_score_threshold})")
-            if getattr(self.llm, "last_error", None):
+            try:
+                res: ScholarAnalysisResult = self.scholar_agent.evaluate_paper(detail)
+            except Exception as error:
+                failed_any = True
+                logger.error(f"[Paper] agent 分析失败，保留论文待重试: {error}")
                 self.notifier.send_alert(
                     alert_key="mail_assist_llm_alert",
-                    title="⚠️ 【邮件助手 - 大模型异常告警】",
-                    content=(
-                        f"🤖 当前主模型: `{self.llm.config.model}`\n"
-                        f"❌ 错误详情: {self.llm.last_error}\n\n"
-                        "📌 处理: 系统本轮已自动切换为启发式规则降级处理。\n"
-                        "💡 建议: 在微信回复 `/llm model` 检查模型连通性，或回复 `/llm model <新模型>` 切换可用模型！"
-                    )
+                    title="⚠️ 【论文 agent 分析失败】",
+                    content=f"模型选择: {'跟随网页全局默认（实际模型见错误详情）' if self.llm.config.model == 'default' else self.llm.config.model}\n错误: {error}\n本轮未生成降级评分或推送，保留待重试。",
                 )
+                continue
+            logger.info(f"[Paper] 《{res.title[:30]}...》相关度评分: {res.relevance_score} (阈值: {self.cfg.app.scholar_score_threshold})")
 
 
             paper_notified = False
@@ -280,6 +280,9 @@ class MailAssistService:
             )
 
         # 记录邮件本身
+        if failed_any:
+            return
+
         self.storage.record_email(
             message_id=email.message_id,
             mailbox_name=mailbox_name,

@@ -154,12 +154,12 @@ class ScholarAgent:
                 pdf_url=paper.pdf_url
             )
 
-        if self.llm.is_configured():
-            res = self._evaluate_with_llm(paper)
-            if res:
-                return res
-
-        return self._heuristic_evaluate(paper)
+        if not self.llm.is_configured():
+            raise RuntimeError("论文 agent 网关未配置")
+        result = self._evaluate_with_llm(paper)
+        if result is None:
+            raise RuntimeError(self.llm.last_error or "论文 agent 分析失败；未生成评分或通知")
+        return result
     def _evaluate_with_llm(self, paper: PaperDetail) -> Optional[ScholarAnalysisResult]:
         topics_desc = "\n".join([f"- {t}" for t in self.profile.research_topics])
         keywords_desc = ", ".join(self.profile.keywords)
@@ -213,7 +213,7 @@ class ScholarAgent:
 论文摘要与正文导读 (包含首页作者单位与机构信息):
 {text_to_read[:3800]}"""
 
-        data = self.llm.chat_json(system_prompt, user_prompt)
+        data = self.llm.chat_json(system_prompt, user_prompt, agent=True)
         if not data:
             return None
 
@@ -245,61 +245,3 @@ class ScholarAgent:
             key_authors=key_authors
         )
 
-    def _heuristic_evaluate(self, paper: PaperDetail) -> ScholarAnalysisResult:
-        """基于关键词交集的启发式匹配兜底."""
-        lower_url = (paper.url or "").lower()
-        if paper.source == "profile" or "citations?user=" in lower_url:
-            return ScholarAnalysisResult(
-                paper_id=paper.paper_id,
-                title=paper.title,
-                relevance_score=10,
-                core_contribution="学者个人主页，已拦截。",
-                method_highlight="无",
-                relevance_reason="非具体论文",
-                tags=["学者主页", "已过滤"],
-                need_notify=False,
-                url=paper.url,
-                pdf_url=paper.pdf_url,
-                published_date="",
-                organization="",
-                research_group="",
-                key_authors=""
-            )
-
-        content = f"{paper.title} {paper.abstract}".lower()
-        matched_topics = [tp for tp in self.profile.research_topics if any(k.lower() in content for k in tp.split())]
-        matched_keywords = [kw for kw in self.profile.keywords if kw.lower() in content]
-
-        score = 40
-        if matched_topics:
-            score += 30
-        if matched_keywords:
-            score += min(len(matched_keywords) * 10, 30)
-
-        need_notify = score >= self.score_threshold
-
-        key_authors = paper.key_authors or ""
-        if not key_authors and paper.authors:
-            if len(paper.authors) == 1:
-                key_authors = paper.authors[0]
-            elif len(paper.authors) == 2:
-                key_authors = f"{paper.authors[0]}, {paper.authors[1]}"
-            else:
-                key_authors = f"一作: {paper.authors[0]}, 资深作者/PI: {paper.authors[-1]}"
-
-        return ScholarAnalysisResult(
-            paper_id=paper.paper_id,
-            title=paper.title,
-            relevance_score=score,
-            core_contribution=paper.abstract[:150] + ("..." if len(paper.abstract) > 150 else ""),
-            method_highlight="基于关键词自动匹配",
-            relevance_reason=f"匹配到关键词: {', '.join(matched_keywords)}" if matched_keywords else "常规学术推荐",
-            tags=matched_keywords[:3],
-            need_notify=need_notify,
-            url=paper.url,
-            pdf_url=paper.pdf_url,
-            published_date=paper.published_date or "",
-            organization=paper.organization or "未知机构",
-            research_group=paper.research_group or "",
-            key_authors=key_authors
-        )

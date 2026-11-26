@@ -11,12 +11,15 @@ notify:
   corp_secret: "YOUR_CORP_SECRET"
   to_user: "@all"
 
-# 2. 大语言模型 (LLM) 配置 (兼容 OpenAI 规范，如 DeepSeek、OpenAI、Kimi、Claude 等)
+# 2. 同一 Antigravity 账号：普通邮件直接请求，论文分析和论文追问走 high agent
 llm:
-  base_url: "https://api.deepseek.com/v1"
-  api_key: "YOUR_LLM_API_KEY"             # 请填入您的大模型 API Key
-  model: "deepseek-chat"                  # 模型名称
+  base_url: "http://127.0.0.1:18890/v1"
+  agent_base_url: "http://127.0.0.1:18890/agent/v1"
+  api_key: ""                              # 从 LLM_GATEWAY_KEY 环境变量读取
+  model: "default"                          # 跟随网页全局默认模型，独立指定 ID 可覆盖
   temperature: 0.2
+  timeout: 50
+  agent_timeout: 250
 
 # 3. 邮箱监听列表 (支持多邮箱并发监听)
 mailboxes:
