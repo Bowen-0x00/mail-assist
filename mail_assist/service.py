@@ -1,5 +1,6 @@
 """邮件监控与通知核心业务编排服务."""
 
+import threading
 import time
 from typing import List, Optional, Dict, Any
 from loguru import logger
@@ -39,24 +40,30 @@ class MailAssistService:
             score_threshold=self.cfg.app.scholar_score_threshold
         )
         self.scholar_fetcher = ScholarFetcher(cache_dir=self.cfg.app.cache_dir, proxy=self.cfg.app.proxy)
+        self._mailbox_fail_counts: Dict[str, int] = {}
+        self._mailbox_last_errors: Dict[str, str] = {}
+        self._mailbox_alerted: Dict[str, bool] = {}
+        self._imap_alert_threshold: int = 3
+        self._imap_alert_cooldown: int = 3600
+        self._check_lock = threading.Lock()
         self.cmd_handler = CommandHandler(self)
         self._start_command_server(port=8087)
-    def process_email(self, mailbox_name: str, email: ParsedEmail):
-        """处理单封邮件的完整生命周期."""
+    def process_email(self, mailbox_name: str, email: ParsedEmail) -> bool:
+        """处理单封邮件的完整生命周期，返回是否发送了通知."""
         msg_id = email.message_id
         if self.storage.is_email_processed(msg_id):
             logger.debug(f"[{mailbox_name}] 邮件已处理过，跳过: {msg_id}")
-            return
+            return False
 
         logger.info(f"[{mailbox_name}] 开始处理新邮件: {email.subject[:40]} (发件人: {email.sender[:30]})")
 
         # 分流处理：学术推送 vs 日常事务
         if email.is_academic and email.papers:
-            self._handle_academic_email(mailbox_name, email)
+            return self._handle_academic_email(mailbox_name, email)
         else:
-            self._handle_task_email(mailbox_name, email)
+            return self._handle_task_email(mailbox_name, email)
 
-    def _handle_task_email(self, mailbox_name: str, email: ParsedEmail):
+    def _handle_task_email(self, mailbox_name: str, email: ParsedEmail) -> bool:
         """处理日常事务/工作/通知邮件."""
         result: TaskAnalysisResult = self.task_agent.analyze(email)
         logger.info(f"[{mailbox_name}] 事务分析完成: 重要度 {result.importance_score}/5, 需通知={result.need_notify}")
@@ -133,7 +140,7 @@ class MailAssistService:
                     with self.storage._get_connection() as conn:
                         conn.execute("UPDATE processed_emails SET is_notified = 1 WHERE message_id = ?", (email.message_id,))
                         conn.commit()
-            return
+            return notified
         # 写入数据库记录去重
         self.storage.record_email(
             message_id=email.message_id,
@@ -146,8 +153,9 @@ class MailAssistService:
             is_notified=notified,
             summary=result.action_summary or result.reason
         )
+        return notified
 
-    def _handle_academic_email(self, mailbox_name: str, email: ParsedEmail):
+    def _handle_academic_email(self, mailbox_name: str, email: ParsedEmail) -> bool:
         """处理包含学术论文（Scholar / arXiv）的推送邮件."""
         logger.info(f"[{mailbox_name}] 检测到学术论文邮件，包含 {len(email.papers)} 篇待阅论文")
         
@@ -281,7 +289,7 @@ class MailAssistService:
 
         # 记录邮件本身
         if failed_any:
-            return
+            return notified_any
 
         self.storage.record_email(
             message_id=email.message_id,
@@ -294,30 +302,117 @@ class MailAssistService:
             is_notified=notified_any,
             summary=f"已阅读分析 {len(email.papers)} 篇论文"
         )
+        return notified_any
 
-    def check_all_mailboxes(self, override_since_days: Optional[int] = None):
-        """遍历所有已启用的邮箱并拉取未读邮件."""
+    def _record_mailbox_check_result(self, m_cfg: MailboxConfig, error: Optional[str]):
+        """追踪各邮箱连续连接/拉取状态，达阈值触发断联告警并在恢复时发送通知."""
+        if error:
+            count = self._mailbox_fail_counts.get(m_cfg.name, 0) + 1
+            self._mailbox_fail_counts[m_cfg.name] = count
+            self._mailbox_last_errors[m_cfg.name] = error
+            if count >= self._imap_alert_threshold:
+                proxy_desc = m_cfg.proxy or "直连"
+                sent = self.notifier.send_alert(
+                    alert_key=f"mail_assist_imap_alert:{m_cfg.name}",
+                    title=f"⚠️ 【邮箱断联告警】{m_cfg.name}",
+                    content=(
+                        f"📬 邮箱: {m_cfg.name} ({m_cfg.host})\n"
+                        f"🌐 代理: {proxy_desc}\n"
+                        f"🔁 连续失败: {count} 次\n"
+                        f"❌ 错误详情: {error}\n\n"
+                        "💡 排查建议: 请检查本地代理节点 (mihomo) 是否可用，或确认邮箱 IMAP 授权码是否有效。"
+                    ),
+                    cooldown_seconds=self._imap_alert_cooldown,
+                    summary=f"{m_cfg.name} 连续 {count} 次拉取失败"
+                )
+                if sent:
+                    self._mailbox_alerted[m_cfg.name] = True
+            return
+
+        prev_count = self._mailbox_fail_counts.get(m_cfg.name, 0)
+        was_alerted = self._mailbox_alerted.pop(m_cfg.name, False)
+        self._mailbox_fail_counts[m_cfg.name] = 0
+        self._mailbox_last_errors.pop(m_cfg.name, None)
+        self.notifier.clear_alert_cooldown(f"mail_assist_imap_alert:{m_cfg.name}")
+        if was_alerted:
+            self.notifier.send_dual_notification(
+                title=f"✅ 【邮箱已恢复】{m_cfg.name}",
+                summary=f"已从连续 {prev_count} 次连接失败中恢复正常",
+                details=(
+                    f"<b>邮箱</b>: {m_cfg.name} ({m_cfg.host})<br/>"
+                    "<b>状态</b>: IMAP 连接已恢复，继续正常监控未读邮件。"
+                ),
+                markdown_content=(
+                    f"### ✅ 【邮箱连接已恢复】{m_cfg.name}\n"
+                    f"**邮箱**: {m_cfg.name} (`{m_cfg.host}`)\n"
+                    f"**状态**: 已从连续 {prev_count} 次连接异常中恢复，现已继续正常监控未读邮件。"
+                ),
+                url="https://mail.google.com",
+                btntxt="打开邮箱"
+            )
+
+    def check_all_mailboxes(self, override_since_days: Optional[int] = None) -> List[Dict[str, Any]]:
+        """遍历所有已启用的邮箱并拉取未读邮件，返回各邮箱执行统计."""
         active_boxes = [m for m in self.cfg.mailboxes if m.enabled]
         if not active_boxes:
             logger.warning("[MailAssist] 当前未启用任何邮箱，请在 config/config.yaml 中将 enabled 改为 true 并配置账号密码")
-            return
+            return []
 
-        for m_cfg in active_boxes:
-            since_days = override_since_days if override_since_days is not None else (
-                m_cfg.since_days if m_cfg.since_days is not None else self.cfg.app.since_days
-            )
-            date_desc = f"最近 {since_days} 天" if since_days else "全量历史"
-            logger.info(f"[{m_cfg.name}] 正在检查未读邮件 (检索范围: {date_desc})...")
-            client = IMAPClient(m_cfg)
-            try:
-                emails = client.fetch_unseen_emails(
-                    max_count=self.cfg.app.max_fetch_emails_per_round,
-                    since_days=since_days
+        results: List[Dict[str, Any]] = []
+        with self._check_lock:
+            for m_cfg in active_boxes:
+                since_days = override_since_days if override_since_days is not None else (
+                    m_cfg.since_days if m_cfg.since_days is not None else self.cfg.app.since_days
                 )
-                for mail in emails:
-                    self.process_email(m_cfg.name, mail)
-            finally:
-                client.disconnect()
+                date_desc = f"最近 {since_days} 天" if since_days else "全量历史"
+                logger.info(f"[{m_cfg.name}] 正在检查未读邮件 (检索范围: {date_desc})...")
+                t0 = time.monotonic()
+                client = IMAPClient(m_cfg)
+                try:
+                    emails = client.fetch_unseen_emails(
+                        max_count=self.cfg.app.max_fetch_emails_per_round,
+                        since_days=since_days,
+                        is_processed_fn=self.storage.is_email_processed
+                    )
+                    self._record_mailbox_check_result(m_cfg, client.last_error)
+                    processed_new = 0
+                    notified_count = 0
+                    for mail in emails:
+                        if not self.storage.is_email_processed(mail.message_id):
+                            processed_new += 1
+                        if self.process_email(m_cfg.name, mail):
+                            notified_count += 1
+                    stats = client.last_fetch_stats or {}
+                    results.append({
+                        "mailbox": m_cfg.name,
+                        "since_days": since_days,
+                        "total_unseen": stats.get("total_unseen", 0),
+                        "skipped_processed": stats.get("skipped_processed", 0),
+                        "fetched_new": len(emails),
+                        "processed_new": processed_new,
+                        "notified": notified_count,
+                        "remaining_unprocessed": stats.get("remaining_unprocessed", 0),
+                        "error": client.last_error,
+                        "elapsed_sec": round(time.monotonic() - t0, 1),
+                    })
+                except Exception as e:
+                    logger.error(f"[{m_cfg.name}] 检查邮箱流程异常: {e}")
+                    self._record_mailbox_check_result(m_cfg, str(e))
+                    results.append({
+                        "mailbox": m_cfg.name,
+                        "since_days": since_days,
+                        "total_unseen": 0,
+                        "skipped_processed": 0,
+                        "fetched_new": 0,
+                        "processed_new": 0,
+                        "notified": 0,
+                        "remaining_unprocessed": 0,
+                        "error": str(e),
+                        "elapsed_sec": round(time.monotonic() - t0, 1),
+                    })
+                finally:
+                    client.disconnect()
+        return results
 
     def send_startup_message(self):
         """发送服务启动与指令手册通知到微信."""
@@ -455,4 +550,11 @@ class MailAssistService:
                 self.check_all_mailboxes()
             except Exception as e:
                 logger.error(f"[MailAssist] 轮询异常: {e}")
+                self.notifier.send_alert(
+                    alert_key="mail_assist_loop_alert",
+                    title="⚠️ 【邮件助手轮询异常】",
+                    content=f"❌ 主循环出现未预期异常: {e}\n📌 系统将在下一轮自动重试。",
+                    cooldown_seconds=1800,
+                    summary="MailAssist 主循环异常"
+                )
             time.sleep(poll_interval)

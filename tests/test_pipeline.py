@@ -264,3 +264,327 @@ def test_scholar_fetcher_heuristics():
 
     date_extracted = ScholarFetcher._extract_date_from_arxiv_id("2403.01234")
     assert date_extracted == "2024-03"
+
+
+def test_send_alert_uses_dual_notification_and_cooldown():
+    """测试 send_alert 走双通道推送，且仅在发送成功时锁定冷却期."""
+    from mail_assist.notifier import BaseNotifier
+
+    class DummyNotifier(BaseNotifier):
+        def __init__(self, next_result: bool = True):
+            self.next_result = next_result
+            self.calls = []
+
+        def send_dual_notification(self, title, summary, details, markdown_content, url=None, btntxt="查看详情"):
+            self.calls.append({
+                "title": title,
+                "summary": summary,
+                "details": details,
+                "markdown_content": markdown_content,
+            })
+            return self.next_result
+
+    notifier = DummyNotifier(next_result=False)
+    ok1 = notifier.send_alert("k1", "⚠️ 测试告警", "错误: <EOF>\n下一行", cooldown_seconds=300, summary="测试摘要")
+    assert ok1 is False
+    assert len(notifier.calls) == 1
+    assert "&lt;EOF&gt;<br/>" in notifier.calls[0]["details"]
+    assert "错误: <EOF>" in notifier.calls[0]["markdown_content"]
+
+    # 上次发送失败时不应进入冷却，允许立即重试
+    notifier.next_result = True
+    ok2 = notifier.send_alert("k1", "⚠️ 测试告警", "错误: <EOF>", cooldown_seconds=300)
+    assert ok2 is True
+    assert len(notifier.calls) == 2
+
+    # 发送成功后冷却期内重复告警被抑制
+    ok3 = notifier.send_alert("k1", "⚠️ 测试告警", "重复错误", cooldown_seconds=300)
+    assert ok3 is False
+    assert len(notifier.calls) == 2
+
+    # 清除冷却后可再次发送
+    notifier.clear_alert_cooldown("k1")
+    ok4 = notifier.send_alert("k1", "⚠️ 测试告警", "新错误", cooldown_seconds=300)
+    assert ok4 is True
+    assert len(notifier.calls) == 3
+
+
+def test_imap_consecutive_failure_alert_and_recovery(monkeypatch):
+    """测试 IMAP 连续失败达阈值触发双通道告警，恢复后发送恢复通知."""
+    from mail_assist.config import AppConfig, MailboxConfig
+    from mail_assist.notifier import BaseNotifier
+    from mail_assist.service import MailAssistService
+    import mail_assist.service as service_mod
+
+    class DummyNotifier(BaseNotifier):
+        def __init__(self):
+            self.dual_calls = []
+
+        def send_dual_notification(self, title, summary, details, markdown_content, url=None, btntxt="查看详情"):
+            self.dual_calls.append({"title": title, "summary": summary, "details": details, "md": markdown_content})
+            return True
+
+    class DummyCfg:
+        app = AppConfig(max_fetch_emails_per_round=5, since_days=3)
+        mailboxes = [
+            MailboxConfig(
+                name="Gmail",
+                type="imap",
+                host="imap.gmail.com",
+                port=993,
+                ssl=True,
+                username="u@gmail.com",
+                password="pwd",
+                enabled=True,
+                proxy="http://127.0.0.1:18889",
+            )
+        ]
+
+    svc = MailAssistService.__new__(MailAssistService)
+    import threading
+    class DummyStorage:
+        def is_email_processed(self, msg_id):
+            return False
+
+    svc.cfg = DummyCfg()
+    svc.storage = DummyStorage()
+    svc.notifier = DummyNotifier()
+    svc._mailbox_fail_counts = {}
+    svc._mailbox_last_errors = {}
+    svc._mailbox_alerted = {}
+    svc._imap_alert_threshold = 3
+    svc._imap_alert_cooldown = 3600
+    svc._check_lock = threading.Lock()
+
+    scripted_errors = [
+        "IMAP 连接异常: EOF",
+        "IMAP 连接异常: EOF",
+        "IMAP 连接异常: EOF",
+        "IMAP 连接异常: EOF",
+        None,
+    ]
+
+    class FakeIMAPClient:
+        def __init__(self, m_cfg):
+            self.last_error = None
+            self.last_fetch_stats = {}
+
+        def fetch_unseen_emails(self, max_count=10, since_days=7, is_processed_fn=None):
+            self.last_error = scripted_errors.pop(0)
+            return []
+
+        def disconnect(self):
+            pass
+
+    monkeypatch.setattr(service_mod, "IMAPClient", FakeIMAPClient)
+
+    # 第 1、2 次失败不告警
+    svc.check_all_mailboxes()
+    svc.check_all_mailboxes()
+    assert svc._mailbox_fail_counts["Gmail"] == 2
+    assert len(svc.notifier.dual_calls) == 0
+
+    # 第 3 次失败触发断联告警
+    svc.check_all_mailboxes()
+    assert svc._mailbox_fail_counts["Gmail"] == 3
+    assert svc._mailbox_alerted["Gmail"] is True
+    assert len(svc.notifier.dual_calls) == 1
+    assert "【邮箱断联告警】Gmail" in svc.notifier.dual_calls[0]["title"]
+
+    # 第 4 次失败在冷却期内不重复告警
+    svc.check_all_mailboxes()
+    assert svc._mailbox_fail_counts["Gmail"] == 4
+    assert len(svc.notifier.dual_calls) == 1
+
+    # 恢复后重置计数并发送恢复通知
+    svc.check_all_mailboxes()
+    assert svc._mailbox_fail_counts["Gmail"] == 0
+    assert "Gmail" not in svc._mailbox_alerted
+    assert "Gmail" not in svc._mailbox_last_errors
+    assert len(svc.notifier.dual_calls) == 2
+    assert "【邮箱已恢复】Gmail" in svc.notifier.dual_calls[1]["title"]
+
+
+def test_imap_client_records_last_error_on_connect_failure(monkeypatch):
+    """测试 IMAPClient 连接失败时记录 last_error 且 fetch_unseen_emails 返回空列表."""
+    import imaplib
+    from mail_assist.config import MailboxConfig
+    from mail_assist.mail_client import IMAPClient
+
+    def boom(*args, **kwargs):
+        raise OSError("connection reset")
+
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", boom)
+    client = IMAPClient(
+        MailboxConfig(
+            name="TestMail",
+            type="imap",
+            host="imap.example.com",
+            port=993,
+            ssl=True,
+            username="u@example.com",
+            password="pwd",
+            enabled=True,
+        )
+    )
+    assert client.connect() is False
+    assert client.last_error and "connection reset" in client.last_error
+    assert client.fetch_unseen_emails() == []
+    assert client.last_error and "connection reset" in client.last_error
+
+
+def test_imap_fetch_skips_processed_message_ids_and_tracks_remaining():
+    """测试拉取未读时优先批量抓取 Message-ID 跳过已处理邮件，并准确统计剩余待扫数量."""
+    from mail_assist.config import MailboxConfig
+    from mail_assist.mail_client import IMAPClient
+
+    def make_raw(msg_id: str, subject: str) -> bytes:
+        return (
+            f"From: sender@example.com\r\n"
+            f"To: user@example.com\r\n"
+            f"Subject: {subject}\r\n"
+            f"Date: Fri, 27 Nov 2026 10:00:00 +0800\r\n"
+            f"Message-ID: <{msg_id}>\r\n"
+            f"Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n"
+            f"Body of {subject}\r\n"
+        ).encode("utf-8")
+
+    class FakeIMAPConn:
+        def __init__(self):
+            self.full_body_fetches = []
+
+        def select(self, mailbox, readonly=True):
+            return "OK", [b"5"]
+
+        def search(self, charset, *criteria):
+            return "OK", [b"1 2 3 4 5"]
+
+        def fetch(self, msg_set, query):
+            if "HEADER.FIELDS" in query:
+                return "OK", [
+                    (b"1 (BODY[HEADER.FIELDS (MESSAGE-ID)] {28}", b"Message-ID: <id_1@test>\r\n\r\n"),
+                    b")",
+                    (b"2 (BODY[HEADER.FIELDS (MESSAGE-ID)] {28}", b"Message-ID: <id_2@test>\r\n\r\n"),
+                    b")",
+                    (b"3 (BODY[HEADER.FIELDS (MESSAGE-ID)] {28}", b"Message-ID: <id_3@test>\r\n\r\n"),
+                    b")",
+                    (b"4 (BODY[HEADER.FIELDS (MESSAGE-ID)] {28}", b"Message-ID: <id_4@test>\r\n\r\n"),
+                    b")",
+                    (b"5 (BODY[HEADER.FIELDS (MESSAGE-ID)] {28}", b"Message-ID: <id_5@test>\r\n\r\n"),
+                    b")",
+                ]
+            self.full_body_fetches.append(msg_set)
+            seq = msg_set.decode()
+            return "OK", [(b"%s (BODY[] {100}" % msg_set, make_raw(f"id_{seq}@test", f"Mail {seq}")), b")"]
+
+        def close(self):
+            pass
+
+        def logout(self):
+            pass
+
+    client = IMAPClient(
+        MailboxConfig(
+            name="Gmail",
+            type="imap",
+            host="imap.gmail.com",
+            port=993,
+            ssl=True,
+            username="u@gmail.com",
+            password="pwd",
+            enabled=True,
+        )
+    )
+    fake_conn = FakeIMAPConn()
+    client._conn = fake_conn
+
+    processed_ids = {"id_4@test", "id_5@test"}
+    emails = client.fetch_unseen_emails(
+        max_count=2,
+        since_days=7,
+        is_processed_fn=lambda mid: mid in processed_ids,
+    )
+
+    assert fake_conn.full_body_fetches == [b"2", b"3"]
+    assert [e.message_id for e in emails] == ["id_2@test", "id_3@test"]
+    assert client.last_fetch_stats == {
+        "total_unseen": 5,
+        "skipped_processed": 2,
+        "fetched_new": 2,
+        "remaining_unprocessed": 1,
+    }
+
+
+def test_cmd_check_sends_completion_summary_with_remaining_count():
+    """测试 /check 执行完毕后会推送包含剩余待扫数量与切回 /days 提示的汇总."""
+    import time
+    from mail_assist.command_handler import CommandHandler
+    from mail_assist.notifier import BaseNotifier
+
+    class DummyNotifier(BaseNotifier):
+        def __init__(self):
+            self.dual_calls = []
+
+        def send_dual_notification(self, title, summary, details, markdown_content, url=None, btntxt="查看详情"):
+            self.dual_calls.append({
+                "title": title,
+                "summary": summary,
+                "details": details,
+                "markdown": markdown_content,
+            })
+            return True
+
+    class DummyService:
+        def __init__(self, scripted_results):
+            self.notifier = DummyNotifier()
+            self._scripted = scripted_results
+
+        def check_all_mailboxes(self):
+            return self._scripted.pop(0)
+
+    scripted = [
+        [{
+            "mailbox": "Gmail",
+            "since_days": 11,
+            "total_unseen": 128,
+            "skipped_processed": 103,
+            "fetched_new": 10,
+            "processed_new": 10,
+            "notified": 2,
+            "remaining_unprocessed": 15,
+            "error": None,
+            "elapsed_sec": 4.2,
+        }],
+        [{
+            "mailbox": "Gmail",
+            "since_days": 11,
+            "total_unseen": 128,
+            "skipped_processed": 113,
+            "fetched_new": 15,
+            "processed_new": 15,
+            "notified": 1,
+            "remaining_unprocessed": 0,
+            "error": None,
+            "elapsed_sec": 3.1,
+        }],
+    ]
+    svc = DummyService(scripted)
+    handler = CommandHandler(svc)
+
+    ack1 = handler._cmd_check()
+    assert "已立即触发邮箱检查" in ack1
+    for _ in range(50):
+        if len(svc.notifier.dual_calls) >= 1:
+            break
+        time.sleep(0.02)
+    assert len(svc.notifier.dual_calls) == 1
+    assert "还有 15 封历史未读待补扫" in svc.notifier.dual_calls[0]["markdown"]
+
+    handler._cmd_check()
+    for _ in range(50):
+        if len(svc.notifier.dual_calls) >= 2:
+            break
+        time.sleep(0.02)
+    assert len(svc.notifier.dual_calls) == 2
+    assert "已全部扫描完毕" in svc.notifier.dual_calls[1]["markdown"]
+    assert "/days" in svc.notifier.dual_calls[1]["markdown"]

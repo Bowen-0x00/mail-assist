@@ -124,8 +124,15 @@ class CommandHandler:
 
         # 组装各邮箱状态与抓取范围
         box_lines = []
+        fail_counts = getattr(self.service, "_mailbox_fail_counts", {})
+        last_errors = getattr(self.service, "_mailbox_last_errors", {})
         for m in cfg.mailboxes:
-            status_tag = "✅已启用" if m.enabled else "⚪未启用"
+            fail_cnt = fail_counts.get(m.name, 0)
+            last_err = last_errors.get(m.name, "")
+            if m.enabled and fail_cnt > 0:
+                status_tag = f"🔴异常(连续{fail_cnt}次): {last_err[:45]}"
+            else:
+                status_tag = "✅已启用" if m.enabled else "⚪未启用"
             days_tag = f"最近 {m.since_days} 天" if m.since_days else f"默认 {cfg.app.since_days} 天"
             box_lines.append(f"  • {m.name}: {days_tag} ({status_tag})")
         boxes_text = "\n".join(box_lines) or "无"
@@ -395,9 +402,99 @@ class CommandHandler:
             return f"⚠️ Cookie 已保存，但验证异常: {e}"
 
     def _cmd_check(self) -> str:
+        import html
         import threading
-        threading.Thread(target=self.service.check_all_mailboxes, daemon=True).start()
-        return f"🔍 **已立即触发邮箱检查**\n\n正在后台拉取配置范围内的未读邮件并进行 AI 评估，如有重要事项或高分论文将立即为您推送！"
+
+        def _run_and_report():
+            try:
+                results = self.service.check_all_mailboxes()
+                if not results:
+                    self.service.notifier.send_dual_notification(
+                        title="ℹ️ MailAssist 手动检查完成",
+                        summary="当前未启用任何监控邮箱",
+                        details="当前配置中没有已启用的邮箱，请检查 config/config.yaml。",
+                        markdown_content="### ℹ️ MailAssist 手动检查完成\n当前配置中没有已启用的邮箱。",
+                        url="https://mail.google.com",
+                        btntxt="查看详情"
+                    )
+                    return
+
+                total_new = sum(r.get("processed_new", 0) for r in results)
+                total_notified = sum(r.get("notified", 0) for r in results)
+                total_remaining = sum(r.get("remaining_unprocessed", 0) for r in results)
+                total_elapsed = round(sum(r.get("elapsed_sec", 0.0) for r in results), 1)
+                has_error = any(bool(r.get("error")) for r in results)
+
+                md_lines = []
+                detail_lines = []
+                for r in results:
+                    box = r.get("mailbox", "未知邮箱")
+                    days = r.get("since_days")
+                    days_txt = f"{days}天" if days else "全量"
+                    if r.get("error"):
+                        md_lines.append(f"- **{box}** ({days_txt}): 🔴 异常 `{r['error']}`")
+                        detail_lines.append(
+                            f"<b>{html.escape(box)}</b> ({days_txt}): 🔴 {html.escape(str(r['error'])[:80])}"
+                        )
+                    else:
+                        md_lines.append(
+                            f"- **{box}** ({days_txt}): 未读 {r.get('total_unseen', 0)} | "
+                            f"跳过已处理 {r.get('skipped_processed', 0)} | "
+                            f"新分析 {r.get('processed_new', 0)} | "
+                            f"推送 {r.get('notified', 0)} | "
+                            f"剩余待扫 {r.get('remaining_unprocessed', 0)}"
+                        )
+                        detail_lines.append(
+                            f"<b>{html.escape(box)}</b> ({days_txt}): "
+                            f"新分析 {r.get('processed_new', 0)} / 推送 {r.get('notified', 0)} / "
+                            f"剩余 {r.get('remaining_unprocessed', 0)}"
+                        )
+
+                if has_error:
+                    footer_md = "⚠️ 本轮存在异常邮箱，请查看上方错误详情。"
+                    footer_html = "⚠️ 本轮存在异常，请检查邮箱/代理状态。"
+                    title = "⚠️ MailAssist 手动检查完成(有异常)"
+                elif total_remaining == 0:
+                    footer_md = "✅ **当前检索范围内的未读邮件已全部扫描完毕，可以放心调整或切回 `/days`！**"
+                    footer_html = "✅ 检索范围内已全部扫描完毕，可以放心切回 /days！"
+                    title = "✅ MailAssist 手动检查完成"
+                else:
+                    footer_md = (
+                        f"⏳ **当前范围内还有 {total_remaining} 封历史未读待补扫**，"
+                        "后台轮询会自动继续推进，或可再次发送 `/check` 立即扫下一批。"
+                    )
+                    footer_html = f"⏳ 还有 {total_remaining} 封待补扫，后台将自动继续或再发 /check。"
+                    title = "⏳ MailAssist 本批检查完成"
+
+                md_content = (
+                    f"### {title}\n"
+                    f"**本轮耗时**: {total_elapsed}s | **新处理**: {total_new} 封 | **推送**: {total_notified} 条\n\n"
+                    + "\n".join(md_lines)
+                    + f"\n\n{footer_md}"
+                )
+                details = "<br/>".join(detail_lines) + f"<br/>{footer_html}"
+                summary = f"新处理 {total_new} 封 | 推送 {total_notified} 条 | 剩余待扫 {total_remaining} 封"
+
+                self.service.notifier.send_dual_notification(
+                    title=title,
+                    summary=summary,
+                    details=details,
+                    markdown_content=md_content,
+                    url="https://mail.google.com",
+                    btntxt="打开邮箱"
+                )
+            except Exception as e:
+                logger.error(f"[Command] 手动 /check 后台执行异常: {e}")
+                self.service.notifier.send_alert(
+                    alert_key="mail_assist_manual_check_alert",
+                    title="⚠️ 【手动 /check 执行异常】",
+                    content=f"❌ 后台检查执行失败: {e}",
+                    cooldown_seconds=60,
+                    summary="手动 /check 执行失败"
+                )
+
+        threading.Thread(target=_run_and_report, daemon=True).start()
+        return "🔍 **已立即触发邮箱检查**\n\n正在后台拉取并跳过已处理邮件，本轮全部完成后会立即推送统计结果与是否可切回 `/days` 的提示！"
 
     def _cmd_set_quiet_hours(self, val: str) -> str:
         clean_val = val.strip()

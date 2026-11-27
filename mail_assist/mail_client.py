@@ -1,9 +1,11 @@
 """IMAP 邮件客户端模块."""
 
+import email
+import re
 import ssl
 import imaplib
 import urllib.parse
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Callable, Dict
 from loguru import logger
 
 try:
@@ -30,8 +32,7 @@ class ProxiedIMAP4_SSL(imaplib.IMAP4_SSL):
         ptype = socks.PROXY_TYPE_SOCKS5 if "socks" in (p.scheme or "").lower() else socks.PROXY_TYPE_HTTP
         sock = socks.socksocket()
         sock.set_proxy(ptype, p.hostname, p.port)
-        if timeout:
-            sock.settimeout(timeout or 15)
+        sock.settimeout(timeout if timeout is not None else 20)
         sock.connect((self.host, self.port))
         return self.ssl_ctx.wrap_socket(sock, server_hostname=self.host)
 
@@ -42,9 +43,12 @@ class IMAPClient:
     def __init__(self, config: MailboxConfig):
         self.config = config
         self._conn: Optional[imaplib.IMAP4] = None
+        self.last_error: Optional[str] = None
+        self.last_fetch_stats: Dict[str, int] = {}
 
     def connect(self) -> bool:
         """建立与 IMAP 服务器的连接并完成登录."""
+        self.last_error = None
         try:
             if self.config.proxy:
                 logger.info(f"[{self.config.name}] 通过指定代理连接: {self.config.proxy}")
@@ -58,13 +62,15 @@ class IMAPClient:
 
             typ, data = self._conn.login(self.config.username, self.config.password)
             if typ != "OK":
-                logger.error(f"[{self.config.name}] IMAP 登录失败: {data}")
+                self.last_error = f"IMAP 登录失败: {data}"
+                logger.error(f"[{self.config.name}] {self.last_error}")
                 return False
 
             logger.info(f"[{self.config.name}] IMAP 连接并登录成功 ({self.config.username})")
             return True
         except Exception as e:
-            logger.error(f"[{self.config.name}] IMAP 连接异常: {e}")
+            self.last_error = f"IMAP 连接异常: {e}"
+            logger.error(f"[{self.config.name}] {self.last_error}")
             self._conn = None
             return False
 
@@ -81,8 +87,52 @@ class IMAPClient:
                 pass
             self._conn = None
 
-    def fetch_unseen_emails(self, max_count: int = 10, since_days: Optional[int] = 7) -> List[ParsedEmail]:
-        """拉取收件箱中的未读邮件 (支持配置最近 N 天的范围过滤)."""
+    def _fetch_message_id_map(self, msg_ids: List[bytes], chunk_size: int = 100) -> Dict[bytes, str]:
+        """批量仅拉取 Message-ID 请求头，用于在下载正文前跳过已处理邮件."""
+        result: Dict[bytes, str] = {}
+        if not msg_ids or not self._conn:
+            return result
+        try:
+            for i in range(0, len(msg_ids), chunk_size):
+                chunk = msg_ids[i:i + chunk_size]
+                id_set = b",".join(chunk)
+                res_type, res_data = self._conn.fetch(id_set, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+                if res_type != "OK" or not res_data:
+                    continue
+                for item in res_data:
+                    if not isinstance(item, tuple) or len(item) < 2:
+                        continue
+                    meta, hdr_bytes = item[0], item[1]
+                    if not isinstance(meta, bytes) or not isinstance(hdr_bytes, bytes):
+                        continue
+                    m_seq = re.match(rb"^\s*(\d+)\b", meta)
+                    if not m_seq:
+                        continue
+                    seq_bytes = m_seq.group(1)
+                    raw_id = email.message_from_bytes(hdr_bytes).get("Message-ID")
+                    if raw_id:
+                        norm_id = raw_id.strip("<> \r\n\t")
+                        if norm_id:
+                            result[seq_bytes] = norm_id
+        except Exception as e:
+            logger.warning(f"[{self.config.name}] 批量拉取 Message-ID 头部失败，回退常规拉取: {e}")
+            return {}
+        return result
+
+    def fetch_unseen_emails(
+        self,
+        max_count: int = 10,
+        since_days: Optional[int] = 7,
+        is_processed_fn: Optional[Callable[[str], bool]] = None
+    ) -> List[ParsedEmail]:
+        """拉取收件箱中的未读邮件 (支持配置最近 N 天与跳过已处理邮件)."""
+        self.last_error = None
+        self.last_fetch_stats = {
+            "total_unseen": 0,
+            "skipped_processed": 0,
+            "fetched_new": 0,
+            "remaining_unprocessed": 0,
+        }
         if not self._conn:
             if not self.connect():
                 return []
@@ -92,7 +142,8 @@ class IMAPClient:
             # 选择收件箱 (采用 readonly=True 只读模式，严防修改邮件已读/未读状态)
             status, _ = self._conn.select("INBOX", readonly=True)
             if status != "OK":
-                logger.warning(f"[{self.config.name}] 无法打开 INBOX")
+                self.last_error = f"无法打开 INBOX: {status}"
+                logger.warning(f"[{self.config.name}] {self.last_error}")
                 return []
 
             # 检索未读邮件 (支持按天数范围过滤，大幅提升速度并忽略远古未读)
@@ -112,9 +163,41 @@ class IMAPClient:
                 return []
 
             msg_ids = data[0].split()
-            logger.info(f"[{self.config.name}] 发现 {len(msg_ids)} 封未读邮件 {date_hint}，拉取最新 {min(len(msg_ids), max_count)} 封")
-            # 取最新的 N 封 (倒序)
-            target_ids = msg_ids[-max_count:]
+            total_unseen = len(msg_ids)
+            scan_ids = msg_ids[-500:]
+            if is_processed_fn is not None:
+                mid_to_msgid = self._fetch_message_id_map(scan_ids)
+                skipped_processed = 0
+                unprocessed_newest_first: List[bytes] = []
+                for mid in reversed(scan_ids):
+                    norm_id = mid_to_msgid.get(mid)
+                    if norm_id and is_processed_fn(norm_id):
+                        skipped_processed += 1
+                        continue
+                    unprocessed_newest_first.append(mid)
+                selected = unprocessed_newest_first[:max_count]
+                target_ids = list(reversed(selected))
+                remaining_unprocessed = max(0, len(unprocessed_newest_first) - len(target_ids))
+            else:
+                target_ids = msg_ids[-max_count:]
+                skipped_processed = 0
+                remaining_unprocessed = max(0, total_unseen - len(target_ids))
+
+            self.last_fetch_stats = {
+                "total_unseen": total_unseen,
+                "skipped_processed": skipped_processed,
+                "fetched_new": len(target_ids),
+                "remaining_unprocessed": remaining_unprocessed,
+            }
+
+            if not target_ids:
+                logger.info(f"[{self.config.name}] 发现 {total_unseen} 封未读 {date_hint}，全部已处理过 (跳过 {skipped_processed} 封)")
+                return []
+
+            logger.info(
+                f"[{self.config.name}] 发现 {total_unseen} 封未读 {date_hint} "
+                f"(已处理跳过 {skipped_processed} 封)，拉取 {len(target_ids)} 封新邮件 (剩余待扫 {remaining_unprocessed} 封)"
+            )
             for mid in target_ids:
                 try:
                     # 使用 BODY.PEEK[] 静默探查正文，绝对不影响 Gmail / QQ 上的未读 (Seen) 状态
@@ -130,9 +213,11 @@ class IMAPClient:
                     continue
 
         except (imaplib.IMAP4.abort, imaplib.IMAP4.error, OSError) as e:
-            logger.warning(f"[{self.config.name}] 连接断开或操作超时: {e}，将在下次循环重试")
+            self.last_error = f"连接断开或操作超时: {e}"
+            logger.warning(f"[{self.config.name}] {self.last_error}，将在下次循环重试")
             self.disconnect()
         except Exception as e:
-            logger.error(f"[{self.config.name}] 拉取未读邮件未预期异常: {e}")
+            self.last_error = f"拉取未读邮件未预期异常: {e}"
+            logger.error(f"[{self.config.name}] {self.last_error}")
 
         return parsed_list

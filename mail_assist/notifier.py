@@ -1,5 +1,6 @@
 """微信通知通道模块 (支持免认证企业微信应用 与 PushPlus 个人微信直推)."""
 
+import html
 import time
 import requests
 from typing import Optional, Dict, Any
@@ -33,8 +34,20 @@ class BaseNotifier:
     def send_markdown(self, content: str, title: Optional[str] = None) -> bool:
         raise NotImplementedError
 
-    def send_alert(self, alert_key: str, title: str, content: str, cooldown_seconds: int = 300) -> bool:
-        """发送告警通知给用户，内置防刷屏冷却时间 (默认 5 分钟内同一类型告警仅发送一次)."""
+    def clear_alert_cooldown(self, alert_key: str) -> None:
+        """清除指定告警的冷却状态 (通常在异常恢复时调用)."""
+        if hasattr(self, "_alert_cooldowns"):
+            self._alert_cooldowns.pop(alert_key, None)
+
+    def send_alert(
+        self,
+        alert_key: str,
+        title: str,
+        content: str,
+        cooldown_seconds: int = 300,
+        summary: Optional[str] = None
+    ) -> bool:
+        """发送告警通知给用户 (走企微 Markdown + 个人微信卡片双通道)，内置防刷屏冷却."""
         now = time.time()
         if not hasattr(self, "_alert_cooldowns"):
             self._alert_cooldowns = {}
@@ -43,10 +56,22 @@ class BaseNotifier:
             logger.debug(f"[Alert] 告警 [{alert_key}] 处于冷却中，跳过重复提醒")
             return False
 
-        self._alert_cooldowns[alert_key] = now
-        full_text = f"{title}\n━━━━━━━━━━━━━━━━━━\n{content}"
+        markdown_content = f"{title}\n━━━━━━━━━━━━━━━━━━\n{content}"
+        preview_text = content if len(content) <= 360 else f"{content[:360]}..."
+        details = html.escape(preview_text).replace("\n", "<br/>")
+
         logger.warning(f"[Alert] 触发告警通知: {title}")
-        return self.send_markdown(full_text, title=title)
+        ok = self.send_dual_notification(
+            title=title,
+            summary=summary or "MailAssist 系统异常告警",
+            details=details,
+            markdown_content=markdown_content,
+            url="https://mail.google.com",
+            btntxt="查看详情"
+        )
+        if ok:
+            self._alert_cooldowns[alert_key] = now
+        return ok
 
 
 class PushPlusNotifier(BaseNotifier):
