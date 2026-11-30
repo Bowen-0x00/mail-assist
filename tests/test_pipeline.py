@@ -588,3 +588,131 @@ def test_cmd_check_sends_completion_summary_with_remaining_count():
     assert len(svc.notifier.dual_calls) == 2
     assert "已全部扫描完毕" in svc.notifier.dual_calls[1]["markdown"]
     assert "/days" in svc.notifier.dual_calls[1]["markdown"]
+
+
+def test_llm_model_status_displays_resolved_model_and_dual_efforts(monkeypatch):
+    """测试 MailAssist 的 /llm model 与 /status 显示实际模型及邮件直连/论文 Agent 双推理深度."""
+    from types import SimpleNamespace
+    from mail_assist.command_handler import CommandHandler
+    from mail_assist.config import LLMConfig
+    from mail_assist.llm_client import LLMClient
+
+    gw_settings = {
+        "backend": "openai-compatible",
+        "base_url": "https://api.example.com/v1",
+        "default_model": "gemini-4-hydrogen",
+        "direct_effort": "medium",
+        "agent_effort": "high",
+        "models": ["gemini-4-hydrogen", "gemini-3.8-flash"],
+    }
+    llm_cfg = LLMConfig(
+        base_url="http://127.0.0.1:18890/v1",
+        agent_base_url="http://127.0.0.1:18890/agent/v1",
+        api_key="test-key",
+        model="default",
+    )
+    client = LLMClient(llm_cfg)
+    monkeypatch.setattr(client, "fetch_gateway_settings", lambda: gw_settings)
+    monkeypatch.setattr(client, "test_model", lambda m: (True, "0.39s"))
+
+    svc = SimpleNamespace(
+        llm=client,
+        cfg=SimpleNamespace(
+            app=SimpleNamespace(quiet_hours="off", poll_interval=180, since_days=7, scholar_score_threshold=65),
+            mailboxes=[],
+            user_profile=SimpleNamespace(keywords=["CXL", "PIM"]),
+        ),
+    )
+    handler = CommandHandler(svc)
+
+    board = handler.handle_command("/llm model")
+    assert "OpenAI 兼容 API (`api.example.com`)" in board
+    assert "`gemini-4-hydrogen` (跟随全局 `default`)" in board
+    assert "邮件直连 `medium` (`/v1`) · 论文研读 `high` (Agent `/agent/v1`)" in board
+    assert "http://127.0.0.1:18890/agent/v1" in board
+    assert "• `gemini-4-hydrogen` (当前)" in board
+
+    status = handler.handle_command("/status")
+    assert "`gemini-4-hydrogen` (跟随全局 `default`)" in status
+    assert "Effort: 邮件 `medium` / 论文 `high`" in status
+
+
+def test_task_email_failure_retains_pending_and_retries_on_recovery(tmp_path):
+    """测试普通事务邮件在 LLM 异常时不记为已处理、写入待重试队列，LLM 恢复后自动补评推送."""
+    from types import SimpleNamespace
+    from mail_assist.agent import TaskAgent, TaskAnalysisResult
+    from mail_assist.parser import ParsedEmail
+    from mail_assist.service import MailAssistService
+    from mail_assist.storage import Storage
+
+    storage = Storage(str(tmp_path / "retry_mail.db"))
+    pushed = []
+    alerts = []
+
+    class FlakyLLM:
+        def __init__(self):
+            self.fail = True
+            self.last_error = None
+            self.config = SimpleNamespace(model="default")
+
+        def is_configured(self):
+            return True
+
+        def chat_json(self, system_prompt, user_prompt, *, agent=False):
+            if self.fail:
+                self.last_error = "502 gateway down"
+                return None
+            self.last_error = None
+            return {
+                "importance_score": 4,
+                "urgency": "high",
+                "action_required": True,
+                "action_summary": "请在周五前确认审稿意见",
+                "deadline": "2026-12-04",
+                "reason": "导师转发的重要事务",
+                "need_notify": True,
+            }
+
+    class DummyNotifier:
+        def send_dual_notification(self, **kwargs):
+            pushed.append(kwargs["title"])
+            return True
+
+        def send_alert(self, **kwargs):
+            alerts.append(kwargs["title"])
+            return True
+
+    flaky_llm = FlakyLLM()
+    svc = MailAssistService.__new__(MailAssistService)
+    svc.storage = storage
+    svc.llm = flaky_llm
+    svc.task_agent = TaskAgent(flaky_llm, min_score_threshold=3)
+    svc.notifier = DummyNotifier()
+    svc.cfg = SimpleNamespace(app=SimpleNamespace(quiet_hours="off"))
+    svc._last_process_failed = False
+
+    email = ParsedEmail(
+        message_id="<msg-retry-001@example.com>",
+        subject="项目进度确认",
+        sender="advisor@uni.edu",
+        date_str="2026-11-30 17:00:00",
+        text_content="请在周五前反馈实验结果。",
+        html_content="",
+    )
+
+    # 1. LLM 异常：不写入 processed_emails、进入 pending_emails、发送告警
+    assert svc.process_email("Gmail", email) is False
+    assert svc._last_process_failed is True
+    assert not storage.is_email_processed(email.message_id)
+    assert storage.is_email_tracked(email.message_id)
+    assert storage.get_pending_email_count() == 1
+    assert len(pushed) == 0
+    assert len(alerts) == 1
+
+    # 2. LLM 恢复：自动重试成功、推送通知、写入 processed_emails 并清空 pending_emails
+    flaky_llm.fail = False
+    res = svc.retry_pending_emails(force=True)
+    assert res["succeeded"] == 1
+    assert res["remaining"] == 0
+    assert storage.is_email_processed(email.message_id)
+    assert len(pushed) == 1

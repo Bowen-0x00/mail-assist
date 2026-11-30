@@ -1,6 +1,7 @@
 """微信交互指令处理器与动态配置热调整模块."""
 
 import re
+import threading
 import yaml
 from typing import Dict, Any, Optional, Tuple
 from loguru import logger
@@ -144,6 +145,7 @@ class CommandHandler:
         # 1. 实时探测大模型健康状态
         llm_model = self.service.llm.config.model
         llm_ok, llm_cost = self.service.llm.test_model(llm_model)
+        llm_info = self._get_llm_runtime_info(llm_model)
         llm_badge = f"🟢 连通正常 (耗时: {llm_cost})" if llm_ok else f"🔴 异常 ({llm_cost})"
 
         # 2. 实时探测知乎 Cookie 状态 (跨应用检查)
@@ -172,10 +174,15 @@ class CommandHandler:
                 except Exception as e:
                     cookie_desc = f"⚠️ 探测超时 ({str(e)[:30]})"
 
+        storage = getattr(self.service, "storage", None)
+        pending_cnt = storage.get_pending_email_count() if (storage and hasattr(storage, "get_pending_email_count")) else 0
+        pending_desc = f"**{pending_cnt}** 封 (等待 LLM 恢复自动补评)" if pending_cnt else "0 封 (队列清空)"
+
         return f"""📊 **MailAssist 当前运行状态看板**
 ━━━━━━━━━━━━━━━━━━
 🟢 **服务状态**: 24/7 守护运行中
-🤖 **大模型引擎**: `{llm_model}` -> {llm_badge}
+🤖 **大模型引擎**: {llm_info['model_display']} ({llm_info['effort_short']}) -> {llm_badge}
+⏳ **待重试队列**: {pending_desc}
 🍪 **知乎抓取凭据**: {cookie_desc}
 🌙 **免打扰时段**: `{cfg.app.quiet_hours}` ({quiet_status})
 ⏰ **全局轮询周期**: 每 {cfg.app.poll_interval} 秒 (约 {cfg.app.poll_interval // 60} 分钟)
@@ -320,52 +327,100 @@ class CommandHandler:
             )
         except Exception as e:
             return f"⚠️ 追问回答生成失败: {e}"
+    def _get_llm_runtime_info(self, configured_model=None, gateway_settings=None):
+        getter = getattr(self.service.llm, "get_runtime_model_info", None)
+        if callable(getter):
+            return getter(configured_model=configured_model, gateway_settings=gateway_settings)
+        cfg_model = configured_model if configured_model is not None else getattr(self.service.llm.config, "model", "default")
+        base_url = getattr(self.service.llm.config, "base_url", "")
+        agent_base_url = getattr(self.service.llm.config, "agent_base_url", "")
+        route = f"`{base_url}` (邮件直连) · `{agent_base_url}` (论文 Agent)" if agent_base_url else f"`{base_url}`"
+        return {
+            "configured_model": cfg_model,
+            "effective_model": cfg_model,
+            "gateway_default_model": None,
+            "follows_default": cfg_model == "default",
+            "channel_label": "共享网关 (未读取到上游通道)",
+            "model_display": f"`{cfg_model}`",
+            "effort_display": "未知 (网关未返回)",
+            "effort_short": "Effort: 未知",
+            "route_display": route,
+            "models": [],
+        }
+
     def _cmd_llm_model(self, model_arg: str) -> str:
         """处理 /llm model 查看状态或切换大模型指令."""
         if not model_arg or model_arg.lower() in ("status", "check", "list", "状态"):
             ok, cost_or_err = self.service.llm.test_model(self.service.llm.config.model)
             status_badge = f"🟢 连通正常 (响应耗时: {cost_or_err})" if ok else f"🔴 异常 ({cost_or_err})"
-            try:
-                model_list = "\n".join(f"• `{name}`" for name in self.service.llm.available_models())
-            except Exception:
+            info = self._get_llm_runtime_info(self.service.llm.config.model)
+            models = info.get("models") or []
+            if not models:
+                try:
+                    models = sorted(self.service.llm.available_models())
+                except Exception:
+                    models = []
+            if models:
+                effective = info.get("effective_model")
+                model_list = "\n".join(
+                    f"• `{name}` (当前)" if name == effective else f"• `{name}`"
+                    for name in models
+                )
+            else:
                 model_list = "模型目录暂不可用"
 
             return (
                 "🤖 **MailAssist 大模型状态看板**\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📌 当前主模型: `{self.service.llm.config.model}`\n"
+                f"📡 当前通道: {info['channel_label']}\n"
+                f"🤖 实际模型: {info['model_display']}\n"
+                f"🧠 推理深度 (Effort): {info['effort_display']}\n"
                 f"⚡ 实时连通性: {status_badge}\n"
-                f"🌐 接口地址: `{self.service.llm.config.base_url}`\n\n"
-                f"📋 **账号模型目录**:\n{model_list}\n\n"
+                f"🌐 网关路由: {info['route_display']}\n\n"
+                f"📋 **可用模型目录**:\n{model_list}\n\n"
                 "💡 **切换模型命令**:\n"
-                "发送：`/llm model <模型名称>`\n"
-                "例如：`/llm model gemini-3.8-flash`"
+                "• 独立指定：`/llm model <模型名称>`（如 `/llm model gemini-3.8-flash`）\n"
+                "• 跟随全局：`/llm model default`"
             )
 
         target_model = model_arg.strip()
         logger.info(f"[MailAssist] 用户请求切换大模型至: {target_model}")
 
         ok, cost_or_err = self.service.llm.test_model(target_model)
+        fetch_gw = getattr(self.service.llm, "fetch_gateway_settings", None)
+        gw = fetch_gw() if callable(fetch_gw) else None
         if ok:
             old_model = self.service.llm.config.model
+            old_info = self._get_llm_runtime_info(old_model, gateway_settings=gw)
             self.service.llm.config.model = target_model
             self._update_yaml_field("config/config.yaml", ["llm", "model"], target_model)
+            new_info = self._get_llm_runtime_info(target_model, gateway_settings=gw)
+            storage = getattr(self.service, "storage", None)
+            pending_cnt = storage.get_pending_email_count() if (storage and hasattr(storage, "get_pending_email_count")) else 0
+            retry_tip = ""
+            if pending_cnt > 0 and hasattr(self.service, "retry_pending_emails"):
+                threading.Thread(target=self.service.retry_pending_emails, kwargs={"force": True}, daemon=True).start()
+                retry_tip = f"\n🔁 检测到 {pending_cnt} 封历史待补评邮件，已在后台自动触发重试！"
             return (
                 "✅ **大模型切换成功！**\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"🔄 原模型: `{old_model}`\n"
-                f"🤖 新模型: `{target_model}`\n"
+                f"📡 当前通道: {new_info['channel_label']}\n"
+                f"🔄 原模型: {old_info['model_display']}\n"
+                f"🤖 新模型: {new_info['model_display']}\n"
+                f"🧠 推理深度 (Effort): {new_info['effort_display']}\n"
                 f"⚡ 连通性测试: 🟢 通过 (耗时: {cost_or_err})\n"
-                "💾 配置文件已持久化保存，后续邮件分析将自动使用该模型！"
+                f"💾 配置文件已持久化保存，后续邮件与论文分析将自动使用新模型！{retry_tip}"
             )
         else:
+            cur_info = self._get_llm_runtime_info(self.service.llm.config.model, gateway_settings=gw)
+            target_info = self._get_llm_runtime_info(target_model, gateway_settings=gw)
             return (
                 "⚠️ **模型连通性测试失败！**\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"目标模型: `{target_model}`\n"
+                f"🎯 目标模型: {target_info['model_display']}\n"
                 f"❌ 失败原因: {cost_or_err}\n\n"
-                f"🛡️ 为保障邮件监控不中断，系统仍保持当前可用模型: `{self.service.llm.config.model}`\n"
-                "💡 建议：发送 `/llm model` 查看可用候选模型列表。"
+                f"🛡️ 为保障邮件监控不中断，系统仍保持当前模型: {cur_info['model_display']}\n"
+                "💡 建议：发送 `/llm model` 查看可用模型列表。"
             )
 
     def _cmd_update_cookie(self, new_cookie: str) -> str:

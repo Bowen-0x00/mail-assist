@@ -45,17 +45,21 @@ class MailAssistService:
         self._mailbox_alerted: Dict[str, bool] = {}
         self._imap_alert_threshold: int = 3
         self._imap_alert_cooldown: int = 3600
+        self._last_process_failed: bool = False
         self._check_lock = threading.Lock()
         self.cmd_handler = CommandHandler(self)
         self._start_command_server(port=8087)
-    def process_email(self, mailbox_name: str, email: ParsedEmail) -> bool:
+    def process_email(self, mailbox_name: str, email: ParsedEmail, *, from_retry: bool = False) -> bool:
         """处理单封邮件的完整生命周期，返回是否发送了通知."""
+        self._last_process_failed = False
         msg_id = email.message_id
         if self.storage.is_email_processed(msg_id):
+            if from_retry and hasattr(self.storage, "remove_pending_email"):
+                self.storage.remove_pending_email(msg_id)
             logger.debug(f"[{mailbox_name}] 邮件已处理过，跳过: {msg_id}")
             return False
 
-        logger.info(f"[{mailbox_name}] 开始处理新邮件: {email.subject[:40]} (发件人: {email.sender[:30]})")
+        logger.info(f"[{mailbox_name}] 开始处理{'待重试' if from_retry else '新'}邮件: {email.subject[:40]} (发件人: {email.sender[:30]})")
 
         # 分流处理：学术推送 vs 日常事务
         if email.is_academic and email.papers:
@@ -64,20 +68,39 @@ class MailAssistService:
             return self._handle_task_email(mailbox_name, email)
 
     def _handle_task_email(self, mailbox_name: str, email: ParsedEmail) -> bool:
-        """处理日常事务/工作/通知邮件."""
-        result: TaskAnalysisResult = self.task_agent.analyze(email)
-        logger.info(f"[{mailbox_name}] 事务分析完成: 重要度 {result.importance_score}/5, 需通知={result.need_notify}")
-        if getattr(self.llm, "last_error", None):
+        """处理日常事务/工作/通知邮件（LLM 失败时保留至待重试队列，不记为已处理）."""
+        try:
+            result: TaskAnalysisResult = self.task_agent.analyze(email)
+        except Exception as error:
+            self._last_process_failed = True
+            logger.error(f"[{mailbox_name}] 事务邮件大模型分析失败，保留至待重试队列: {error}")
+            retry_cnt = (
+                self.storage.enqueue_pending_email(mailbox_name, email, category="task", error=str(error))
+                if hasattr(self.storage, "enqueue_pending_email")
+                else 1
+            )
+            pending_total = (
+                self.storage.get_pending_email_count()
+                if hasattr(self.storage, "get_pending_email_count")
+                else 1
+            )
+            llm_info = self.llm.get_runtime_model_info() if hasattr(self.llm, "get_runtime_model_info") else None
+            model_desc = llm_info["model_display"] if llm_info else f"`{self.llm.config.model}`"
+            effort_desc = llm_info["effort_display"] if llm_info else "未知"
             self.notifier.send_alert(
                 alert_key="mail_assist_llm_alert",
                 title="⚠️ 【邮件助手 - 大模型异常告警】",
                 content=(
-                    f"🤖 当前主模型: `{self.llm.config.model}`\n"
-                    f"❌ 错误详情: {self.llm.last_error}\n\n"
-                    "📌 处理: 系统本轮已自动切换为启发式规则降级处理。\n"
+                    f"🤖 实际模型: {model_desc}\n"
+                    f"🧠 推理深度 (Effort): {effort_desc}\n"
+                    f"❌ 错误详情: {error}\n\n"
+                    f"📌 处理: 该封邮件未记入已处理，已保留至待重试队列（当前待重试: {pending_total} 封，第 {retry_cnt} 次记录），大模型恢复后将自动重新分析！\n"
                     "💡 建议: 在微信回复 `/llm model` 检查模型连通性，或回复 `/llm model <新模型>` 切换可用模型！"
                 )
             )
+            return False
+
+        logger.info(f"[{mailbox_name}] 事务分析完成: 重要度 {result.importance_score}/5, 需通知={result.need_notify}")
 
 
         notified = False
@@ -140,6 +163,8 @@ class MailAssistService:
                     with self.storage._get_connection() as conn:
                         conn.execute("UPDATE processed_emails SET is_notified = 1 WHERE message_id = ?", (email.message_id,))
                         conn.commit()
+            if hasattr(self.storage, "remove_pending_email"):
+                self.storage.remove_pending_email(email.message_id)
             return notified
         # 写入数据库记录去重
         self.storage.record_email(
@@ -153,6 +178,8 @@ class MailAssistService:
             is_notified=notified,
             summary=result.action_summary or result.reason
         )
+        if hasattr(self.storage, "remove_pending_email"):
+            self.storage.remove_pending_email(email.message_id)
         return notified
 
     def _handle_academic_email(self, mailbox_name: str, email: ParsedEmail) -> bool:
@@ -161,6 +188,7 @@ class MailAssistService:
         
         notified_any = False
         failed_any = False
+        last_paper_err = ""
         # 逐篇获取并阅读评估 (限制每次最多深度评估 5 篇，避免过载)
         for p_item in email.papers[:5]:
             if self.storage.is_paper_processed(p_item.paper_id):
@@ -183,13 +211,17 @@ class MailAssistService:
                 res: ScholarAnalysisResult = self.scholar_agent.evaluate_paper(detail)
             except Exception as error:
                 failed_any = True
+                last_paper_err = str(error)
                 logger.error(f"[Paper] agent 分析失败，保留论文待重试: {error}")
+                llm_info = self.llm.get_runtime_model_info() if hasattr(self.llm, "get_runtime_model_info") else None
+                model_desc = llm_info["model_display"] if llm_info else f"`{self.llm.config.model}`"
+                effort_desc = llm_info["effort_display"] if llm_info else "未知"
                 self.notifier.send_alert(
                     alert_key="mail_assist_llm_alert",
                     title="⚠️ 【论文 agent 分析失败】",
-                    content=f"模型选择: {'跟随网页全局默认（实际模型见错误详情）' if self.llm.config.model == 'default' else self.llm.config.model}\n错误: {error}\n本轮未生成降级评分或推送，保留待重试。",
+                    content=f"🤖 实际模型: {model_desc}\n🧠 推理深度 (Effort): {effort_desc}\n❌ 错误: {error}\n📌 本轮未生成降级评分或推送，已保留至本地待重试队列，LLM 恢复后将自动补评！",
                 )
-                continue
+                break
             logger.info(f"[Paper] 《{res.title[:30]}...》相关度评分: {res.relevance_score} (阈值: {self.cfg.app.scholar_score_threshold})")
 
 
@@ -287,8 +319,11 @@ class MailAssistService:
                 key_authors=big_names
             )
 
-        # 记录邮件本身
+        # 记录邮件本身（若有论文分析失败则持久化至待重试队列，不标记邮件为已处理）
         if failed_any:
+            self._last_process_failed = True
+            if hasattr(self.storage, "enqueue_pending_email"):
+                self.storage.enqueue_pending_email(mailbox_name, email, category="scholar", error=last_paper_err)
             return notified_any
 
         self.storage.record_email(
@@ -302,6 +337,8 @@ class MailAssistService:
             is_notified=notified_any,
             summary=f"已阅读分析 {len(email.papers)} 篇论文"
         )
+        if hasattr(self.storage, "remove_pending_email"):
+            self.storage.remove_pending_email(email.message_id)
         return notified_any
 
     def _record_mailbox_check_result(self, m_cfg: MailboxConfig, error: Optional[str]):
@@ -351,6 +388,31 @@ class MailAssistService:
                 btntxt="打开邮箱"
             )
 
+    def retry_pending_emails(self, force: bool = False, limit: int = 10) -> Dict[str, int]:
+        """自动重试因 LLM 故障保留的待评估邮件（普通邮件与论文邮件统一处理，首次失败即熔断）."""
+        if not hasattr(self.storage, "get_due_pending_emails"):
+            return {"attempted": 0, "succeeded": 0, "failed": 0, "remaining": 0}
+        pending = self.storage.get_due_pending_emails(limit=limit, force=force)
+        if not pending:
+            return {"attempted": 0, "succeeded": 0, "failed": 0, "remaining": self.storage.get_pending_email_count()}
+
+        logger.info(f"[MailAssist] 开始自动重试 {len(pending)} 封待补评邮件...")
+        attempted = 0
+        succeeded = 0
+        failed = 0
+        for mailbox_name, mail in pending:
+            attempted += 1
+            self.process_email(mailbox_name, mail, from_retry=True)
+            if self._last_process_failed:
+                failed += 1
+                logger.warning("[MailAssist] 待重试邮件依然遇到 LLM 异常，本轮熔断剩余队列，等待下轮恢复")
+                break
+            succeeded += 1
+        remaining = self.storage.get_pending_email_count()
+        if succeeded > 0:
+            logger.info(f"[MailAssist] 自动补评完成: 成功 {succeeded}/{attempted} 封，队列剩余 {remaining} 封")
+        return {"attempted": attempted, "succeeded": succeeded, "failed": failed, "remaining": remaining}
+
     def check_all_mailboxes(self, override_since_days: Optional[int] = None) -> List[Dict[str, Any]]:
         """遍历所有已启用的邮箱并拉取未读邮件，返回各邮箱执行统计."""
         active_boxes = [m for m in self.cfg.mailboxes if m.enabled]
@@ -360,6 +422,15 @@ class MailAssistService:
 
         results: List[Dict[str, Any]] = []
         with self._check_lock:
+            retry_res = self.retry_pending_emails()
+            llm_down_this_round = retry_res.get("failed", 0) > 0
+            llm_obj = getattr(self, "llm", None)
+            last_err = getattr(llm_obj, "last_error", None) or "LLM 通道暂不可用"
+            is_tracked_fn = (
+                self.storage.is_email_tracked
+                if hasattr(self.storage, "is_email_tracked")
+                else self.storage.is_email_processed
+            )
             for m_cfg in active_boxes:
                 since_days = override_since_days if override_since_days is not None else (
                     m_cfg.since_days if m_cfg.since_days is not None else self.cfg.app.since_days
@@ -372,16 +443,24 @@ class MailAssistService:
                     emails = client.fetch_unseen_emails(
                         max_count=self.cfg.app.max_fetch_emails_per_round,
                         since_days=since_days,
-                        is_processed_fn=self.storage.is_email_processed
+                        is_processed_fn=is_tracked_fn
                     )
                     self._record_mailbox_check_result(m_cfg, client.last_error)
                     processed_new = 0
                     notified_count = 0
                     for mail in emails:
+                        if llm_down_this_round:
+                            if not is_tracked_fn(mail.message_id) and hasattr(self.storage, "enqueue_pending_email"):
+                                cat = "scholar" if (mail.is_academic and mail.papers) else "task"
+                                self.storage.enqueue_pending_email(m_cfg.name, mail, category=cat, error=str(last_err))
+                            continue
                         if not self.storage.is_email_processed(mail.message_id):
                             processed_new += 1
                         if self.process_email(m_cfg.name, mail):
                             notified_count += 1
+                        if getattr(self, "_last_process_failed", False):
+                            llm_down_this_round = True
+                            last_err = getattr(getattr(self, "llm", None), "last_error", None) or last_err
                     stats = client.last_fetch_stats or {}
                     results.append({
                         "mailbox": m_cfg.name,
@@ -420,11 +499,16 @@ class MailAssistService:
         title = "🚀 MailAssist 邮件监控服务已就绪"
         summary = f"状态: 正常运行 (24/7 守护) | 活跃邮箱: {', '.join(active_boxes) or '无'}"
         
+        llm_info = self.llm.get_runtime_model_info() if hasattr(self.llm, "get_runtime_model_info") else None
+        model_label = llm_info["model_display"] if llm_info else f"`{self.cfg.llm.model}`"
+        effort_label = llm_info["effort_display"] if llm_info else "未知"
+        details_model = f"{llm_info['effective_model']} ({llm_info['effort_short']})" if llm_info else self.cfg.llm.model
+
         details = f"<b>检索范围</b>: 最近 {self.cfg.app.since_days} 天未读邮件<br/>" \
                   f"<b>免打扰时段</b>: {self.cfg.app.quiet_hours} (夜间静默不打扰)<br/>" \
                   f"<b>轮询周期</b>: 每 {self.cfg.app.poll_interval} 秒 (约 {self.cfg.app.poll_interval // 60} 分钟)<br/>" \
                   f"<b>论文阈值</b>: {self.cfg.app.scholar_score_threshold} 分及以上推送<br/>" \
-                  f"<b>大模型</b>: {self.cfg.llm.model}<br/>" \
+                  f"<b>实际模型</b>: {details_model}<br/>" \
                   f"<div class=\"highlight\">💡 <b>微信快捷指令支持</b>:<br/>" \
                   f"• <code>/check</code> : 立即触发一次邮箱检查<br/>" \
                   f"• <code>/status</code> : 查看当前运行状态与配置<br/>" \
@@ -443,7 +527,8 @@ class MailAssistService:
 **免打扰时段**: `{self.cfg.app.quiet_hours}` (夜间静默不推送)
 **轮询周期**: 每 {self.cfg.app.poll_interval} 秒 (约 {self.cfg.app.poll_interval // 60} 分钟)
 **论文阈值**: {self.cfg.app.scholar_score_threshold} 分及以上推送
-**大模型**: {self.cfg.llm.model}
+**实际模型**: {model_label}
+**推理深度 (Effort)**: {effort_label}
 
 > 💡 **微信快捷指令支持**：在此对话框回复以下命令可实时调参：
 > - `/check` 或 `查邮件`：立即触发一次邮箱检查

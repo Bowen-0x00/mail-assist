@@ -48,14 +48,17 @@ class TaskAgent:
         self.min_score_threshold = min_score_threshold
 
     def analyze(self, email: ParsedEmail) -> TaskAnalysisResult:
-        """分析邮件的重要度、时效性与待办事项."""
-        # 1. 尝试大模型分析
+        """分析邮件的重要度、时效性与待办事项.
+
+        - 已配置大模型时：严格由大模型评估，失败则抛异常交由上层保留至待重试队列（不降级覆盖已处理记录）。
+        - 未配置大模型时：使用本地关键词启发式兜底。
+        """
         if self.llm.is_configured():
             res = self._analyze_with_llm(email)
-            if res:
-                return res
+            if res is None:
+                raise RuntimeError(self.llm.last_error or "邮件事务大模型分析失败；已保留待重试")
+            return res
 
-        # 2. 启发式规则兜底 (无大模型或大模型超时)
         return self._heuristic_analysis(email)
 
     def _analyze_with_llm(self, email: ParsedEmail) -> Optional[TaskAnalysisResult]:

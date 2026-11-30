@@ -1,12 +1,44 @@
 """LLM 客户端包装模块 (兼容 OpenAI 规范)."""
 
 import json
+import os
 import re
+from urllib.parse import urlparse
 import httpx
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 from openai import OpenAI
 from loguru import logger
 from .config import LLMConfig
+
+
+def _gateway_root_url(base_url: str) -> str:
+    root = (base_url or "").strip().rstrip("/")
+    for suffix in ("/agent/v1", "/v1"):
+        if root.endswith(suffix):
+            return root[: -len(suffix)]
+    return root
+
+
+def _format_channel_label(backend: Optional[str], upstream_base_url: str = "") -> str:
+    if backend == "openai-compatible":
+        host = urlparse(upstream_base_url).netloc if upstream_base_url else ""
+        return f"OpenAI 兼容 API (`{host}`)" if host else "OpenAI 兼容 API"
+    if backend == "antigravity":
+        return "Antigravity OAuth"
+    return "共享网关 (未读取到上游通道)"
+
+
+def _format_model_display(configured_model: str, effective_model: str, gateway_default_model: Optional[str]) -> str:
+    if configured_model == "default":
+        if effective_model and effective_model != "default":
+            return f"`{effective_model}` (跟随全局 `default`)"
+        return "`default` (未解析到全局默认模型)"
+    if gateway_default_model:
+        if effective_model == gateway_default_model:
+            return f"`{effective_model}` (独立指定，与全局默认一致)"
+        return f"`{effective_model}` (独立指定，全局默认: `{gateway_default_model}`)"
+    return f"`{effective_model}`"
+
 
 class LLMClient:
     """兼容 OpenAI 接口标准的统一大模型调用器."""
@@ -16,6 +48,7 @@ class LLMClient:
         self.client: Optional[OpenAI] = None
         self.agent_client: Optional[OpenAI] = None
         self.last_error: Optional[str] = None
+        self.last_resolved_model: Optional[str] = None
         if config.api_key and config.api_key != "YOUR_LLM_API_KEY":
             self.client = OpenAI(
                 base_url=config.base_url, api_key=config.api_key, max_retries=0,
@@ -34,6 +67,9 @@ class LLMClient:
         if response_format:
             kwargs["response_format"] = response_format
         response = client.chat.completions.create(**kwargs)
+        resolved = getattr(response, "model", None)
+        if resolved:
+            self.last_resolved_model = str(resolved)
         content = response.choices[0].message.content or ""
         if not content.strip():
             raise RuntimeError("模型未返回有效回答")
@@ -42,7 +78,64 @@ class LLMClient:
     def available_models(self) -> list[str]:
         if not self.client:
             return []
-        return [model.id for model in self.client.models.list().data]
+        return sorted(model.id for model in self.client.models.list().data)
+
+    def fetch_gateway_settings(self) -> Optional[Dict[str, Any]]:
+        """读取本机共享网关的当前通道、全局默认模型与推理深度配置."""
+        root = _gateway_root_url(self.config.base_url or self.config.agent_base_url)
+        key = os.environ.get("LLM_GATEWAY_KEY") or self.config.api_key
+        if not root or not key or key == "YOUR_LLM_API_KEY":
+            return None
+        try:
+            with httpx.Client(timeout=5.0, trust_env=False) as client:
+                resp = client.get(f"{root}/settings", headers={"Authorization": f"Bearer {key}"})
+            if resp.status_code == 200:
+                payload = resp.json()
+                settings = payload.get("settings") if isinstance(payload, dict) else None
+                if isinstance(settings, dict):
+                    return settings
+        except Exception as error:
+            logger.debug(f"[LLM] 读取共享网关配置失败: {error}")
+        return None
+
+    def get_runtime_model_info(self, configured_model: Optional[str] = None, gateway_settings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """解析实际生效模型、上游通道与双路由推理深度 (邮件直连 + 论文 Agent)."""
+        cfg_model = (configured_model if configured_model is not None else self.config.model or "default").strip() or "default"
+        gw = gateway_settings if gateway_settings is not None else self.fetch_gateway_settings()
+        gw_default = (gw.get("default_model") or "").strip() if isinstance(gw, dict) else ""
+        gw_default_opt = gw_default or None
+        follows_default = cfg_model == "default"
+        effective_model = (gw_default_opt or self.last_resolved_model or "default") if follows_default else cfg_model
+        backend = gw.get("backend") if isinstance(gw, dict) else None
+        upstream_base_url = str(gw.get("base_url") or "") if isinstance(gw, dict) else ""
+        direct_effort = str(gw.get("direct_effort") or "low") if isinstance(gw, dict) else None
+        agent_effort = str(gw.get("agent_effort") or "high") if isinstance(gw, dict) else None
+        models: List[str] = []
+        if isinstance(gw, dict) and isinstance(gw.get("models"), list) and gw["models"]:
+            models = sorted(str(m) for m in set(gw["models"]))
+        if direct_effort and agent_effort:
+            effort_display = f"邮件直连 `{direct_effort}` (`/v1`) · 论文研读 `{agent_effort}` (Agent `/agent/v1`)"
+            effort_short = f"Effort: 邮件 `{direct_effort}` / 论文 `{agent_effort}`"
+        else:
+            effort_display = "未知 (网关未返回)"
+            effort_short = "Effort: 未知"
+        route_display = f"`{self.config.base_url}` (邮件直连) · `{self.config.agent_base_url}` (论文 Agent)"
+        return {
+            "configured_model": cfg_model,
+            "effective_model": effective_model,
+            "gateway_default_model": gw_default_opt,
+            "follows_default": follows_default,
+            "backend": backend,
+            "upstream_base_url": upstream_base_url,
+            "channel_label": _format_channel_label(backend, upstream_base_url),
+            "direct_effort": direct_effort,
+            "agent_effort": agent_effort,
+            "model_display": _format_model_display(cfg_model, effective_model, gw_default_opt),
+            "effort_display": effort_display,
+            "effort_short": effort_short,
+            "route_display": route_display,
+            "models": models,
+        }
 
     def test_model(self, model_name: str) -> tuple[bool, str]:
         if not self.client:
@@ -52,8 +145,11 @@ class LLMClient:
         try:
             response = self.client.chat.completions.create(
                 model=model_name, messages=[{"role": "user", "content": "Reply OK"}],
-                max_tokens=16, timeout=12.0,
+                max_tokens=16, timeout=30.0,
             )
+            resolved = getattr(response, "model", None)
+            if resolved:
+                self.last_resolved_model = str(resolved)
             if response.choices[0].message.content:
                 return True, f"{time.monotonic() - start:.2f}s"
             return False, "模型未返回回答"
